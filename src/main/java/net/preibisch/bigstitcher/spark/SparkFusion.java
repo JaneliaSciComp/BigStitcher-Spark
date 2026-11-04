@@ -784,10 +784,16 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 
 						if ( intensityN5PathURI != null )
 						{
+							// TPS renders the underlying (unsplit) views, and the coefficients were solved for those
+							final List< ViewId > coefficientViews = fusionMethod == FusionMethod.AFFINE
+									? overlappingViews
+									: SplitImgLoaderThinPlateSplineFusion.underlyingViewIds( overlappingViews,
+											( ( SplitViewerImgLoader ) dataLocal.getSequenceDescription().getImgLoader() ).new2oldSetupId() );
+
 							coefficients = new HashMap<>();
 							try ( N5Reader intensityN5Reader = URITools.instantiateN5Reader( intensityN5StorageType, intensityN5PathURI ) )
 							{
-								overlappingViews.forEach( v -> {
+								coefficientViews.forEach( v -> {
 									final Coefficients coeff = IntensityCorrection.readCoefficients( intensityN5Reader, intensityN5Group, intensityN5Dataset, v );
 									// the stored per-view threshold only takes effect if it was asked for
 									coefficients.put( v, intensityMaskBelowThreshold ? coeff : coeff.withThreshold( Double.NaN ) );
