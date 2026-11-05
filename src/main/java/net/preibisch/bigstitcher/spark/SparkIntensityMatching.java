@@ -60,7 +60,7 @@ public class SparkIntensityMatching extends AbstractSelectableViews
 
 	@Option(names = {"--method"}, defaultValue = "RANSAC", showDefaultValue = CommandLine.Help.Visibility.ALWAYS,
 			description = "Method to match intensities between overlapping views: RANSAC, HISTOGRAM or MEDIAN (the ratio of the medians "
-					+ "of the voxels both views see, a pure gain per pair; for a SCALE solve or solve-intensities --gainField)")
+					+ "of the voxels both views see, a pure gain per pair; for a SCALE solve)")
 	private Method intensityMatchingMethod;
 
 	@Option(names = { "--numBins" }, description = "number of quantile samples (bins) taken from each intensity distribution for histogram matching (default: 100, only for HISTOGRAM method)")

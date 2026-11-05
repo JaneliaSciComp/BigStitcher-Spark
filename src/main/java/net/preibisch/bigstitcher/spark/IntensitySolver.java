@@ -85,14 +85,6 @@ public class IntensitySolver extends AbstractSelectableViews {
 			+ "e.g. 2 (default: 0, off)")
 	private double backgroundWeight = 0;
 
-	@CommandLine.Option(names = { "--gainField" }, description = "solve per-view gains plus one log-linear ramp fixed in every view's frame "
-			+ "(spotlight's gain field) instead of --transformationModel; best with match-intensities --method MEDIAN (default: false)")
-	private boolean gainField = false;
-
-	@CommandLine.Option(names = { "--gainFieldLambda" }, description = "ridge on the log gains of the --gainField solve; it fixes the "
-			+ "global level and damps views with few overlaps (default: 0.001)")
-	private double gainFieldLambda = 0.001;
-
 	@Override
 	public Void call() throws Exception
 	{
@@ -108,8 +100,6 @@ public class IntensitySolver extends AbstractSelectableViews {
 		p.solverIterations = maxIterations;
 		p.minSignal = minSignal;
 		p.backgroundWeight = backgroundWeight;
-		p.gainField = gainField;
-		p.gainFieldLambda = gainFieldLambda;
 		p.createModel();
 
 		final URI outPathURI = URITools.toURI( outputPathURIString );
@@ -213,7 +203,7 @@ public class IntensitySolver extends AbstractSelectableViews {
 
 		System.out.println( "Running solve... " );
 
-		final Map< ViewId, Coefficients > coefficients = IntensityCorrectionPipeline.solve( spimData, pairwiseMatches, thresholds, backgrounds, p );
+		final Map< ViewId, Coefficients > coefficients = IntensityCorrectionPipeline.solve( pairwiseMatches, thresholds, backgrounds, p );
 
 		if ( thresholds != null )
 		{
