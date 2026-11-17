@@ -36,6 +36,7 @@ import net.preibisch.bigstitcher.spark.util.Import;
 import net.preibisch.legacy.io.TextFileAccess;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.boundingbox.BoundingBox;
+import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
 import net.preibisch.mvrecon.process.boundingbox.BoundingBoxMaximal;
 import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.grouping.Group;
 import picocli.CommandLine;
@@ -46,6 +47,8 @@ import picocli.CommandLine.Option;
  * BigStitcher project to 3D points given on the command line ({@code -p}) and/or read from a CSV file
  * ({@code --csvIn}), and writes the transformed {@code x,y,z} coordinates to {@code --csvOut} or, if omitted,
  * to {@code stdout}. Also prints the maximal bounding box of the whole acquisition. Not a Spark job.
+ * The points are pixel coordinates of the view as it is loaded; for a sheared (stage-scanned) view that is its
+ * canvas (the raw stack with every plane shifted by whole pixels), the frame of its interest points.
  */
 public class TransformPoints extends AbstractBasic
 {
@@ -127,6 +130,10 @@ public class TransformPoints extends AbstractBasic
 		final ViewId view = Import.getViewId( vi );
 
 		System.out.println( "Using transformations of viewId: " + Group.pvid( view ) );
+
+		if ( Shear.isSheared( data.getSequenceDescription().getViewSetups().get( view.getViewSetupId() ) ) )
+			System.out.println( "Note: " + Group.pvid( view ) + " is a sheared (stage-scanned) view. The points are taken as pixel coordinates of the view as it is loaded (its canvas: the raw stack "
+					+ "with every plane shifted by whole pixels, as its interest points are stored), not as pixel coordinates of the raw stack." );
 
 		final ViewRegistration vr = data.getViewRegistrations().getViewRegistration( view );
 		vr.updateModel();

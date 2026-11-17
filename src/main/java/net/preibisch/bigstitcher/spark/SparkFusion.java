@@ -98,10 +98,12 @@ import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.boundingbox.BoundingBox;
 import net.preibisch.mvrecon.fiji.spimdata.imgloaders.splitting.SplitViewerImgLoader;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPoints;
+import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
 import net.imglib2.realtransform.ThinplateSplineTransform;
 import net.preibisch.mvrecon.process.fusion.blk.BlkAffineFusion;
 import net.preibisch.mvrecon.process.fusion.blk.BlkThinPlateSplineFusion;
 import net.preibisch.mvrecon.process.fusion.blk.DisplacementFieldN5Tools;
+import net.preibisch.mvrecon.process.fusion.blk.ShearedViews;
 import net.preibisch.mvrecon.process.fusion.blk.SplitImgLoaderThinPlateSplineFusion;
 import net.preibisch.mvrecon.process.fusion.blk.SplitImgLoaderThinPlateSplineFusion.LandmarkRecord;
 import net.preibisch.mvrecon.process.fusion.tps.Landmarks;
@@ -127,6 +129,10 @@ import util.URITools;
  * Optionally applies intensity-correction coefficients, prefetches the required input blocks per
  * job, or writes coverage masks instead of fused intensities ({@code --coverageMasks}: where the
  * views have data; until 2026-11-17 {@code --masks}, a name that is kept free for per-view input masks).
+ * <p>
+ * Sheared (stage-scanned) views are fused by multiview-reconstruction's block-based affine fusion from their
+ * valid region ({@link ShearedViews}); what does not work for them is refused or announced once on the driver,
+ * before anything is computed ({@link #shearedViewsCheck}).
  */
 public class SparkFusion extends AbstractInfrastructure implements Callable<Void>, Serializable
 {
@@ -154,7 +160,10 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 	@Option(names = "--coverageMaskOffset", description = "allows to make the coverage masks larger (+, the mask will include some background) or smaller (-, some fused content will be cut off), warning: in the non-isotropic coordinate space of the raw input images (default: 0.0,0.0,0.0). This option was called --maskOffset until 2026-11-17 (there is no alias)")
 	private String coverageMaskOffset = "0.0,0.0,0.0";
 
-	@Option(names = {"-f", "--fusion"}, description = "Strategy for merging overlapping views during fusion, supported: AVG, AVG_BLEND, "/*AVG_CONTENT, AVG_BLEND_CONTENT*/+", MAX_INTENSITY, LOWEST_VIEWID_WINS, HIGHEST_VIEWID_WINS, CLOSEST_PIXEL_WINS (default: AVG_BLEND)")
+	@Option(names = {"-f", "--fusion"}, description = "Strategy for merging overlapping views during fusion, supported: AVG, AVG_BLEND, "/*AVG_CONTENT, AVG_BLEND_CONTENT*/+", MAX_INTENSITY, LOWEST_VIEWID_WINS, HIGHEST_VIEWID_WINS, CLOSEST_PIXEL_WINS, DEEPEST_INSIDE_WINS (default: AVG_BLEND). "
+			+ "CLOSEST_PIXEL_WINS takes each pixel from the view whose center is closest; DEEPEST_INSIDE_WINS takes it from the view in which it lies deepest inside (farthest from the faces of that view's data), "
+			+ "the rule to use instead of CLOSEST_PIXEL_WINS for sheared (stage-scanned) views, whose data is a slanted box: it puts the seam of two sheared tiles in the middle of their overlap, parallel to their faces, "
+			+ "where CLOSEST_PIXEL_WINS hands over at the first or last planes of a stack (allowed, with a warning). Sheared views can be fused with every strategy listed here; only -fm AFFINE.")
 	private FusionType fusionType = FusionType.AVG_BLEND;
 
 	@Option(names = {"-fm", "--fusionMethod"}, description = "The transformation models used for fusion, AFFINE or THIN_PLATE_SPLINE (TPS). TPS requires a split dataset with at least 2x2x2 split views (default: AFFINE).")
@@ -360,6 +369,16 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 				return null;
 			}
 
+			// sheared (stage-scanned) views cannot be split yet (split-images refuses them), and the thin-plate-spline fusion
+			// only works on split datasets
+			final String shearedTPS = shearedViewsRefuseThinPlateSpline( dataGlobal );
+
+			if ( shearedTPS != null )
+			{
+				System.out.println( shearedTPS );
+				return null;
+			}
+
 			if ( SplitImgLoaderThinPlateSplineFusion.getUnderlyingImageLoader( dataGlobal ) == null )
 			{
 				System.out.println( "FusionMethod.THIN_PLATE_SPLINE: ImageLoader is not a SplitViewerImgLoader, this is required for thin plate spline fusion. Please split the dataset first." );
@@ -500,6 +519,11 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 		{
 			viewIdsGlobal = Import.getViewIds( dataGlobal );
 		}
+
+		// sheared (stage-scanned) views: what is not available for them is refused here, what the fusion will do differently
+		// for them is said here once (and not by every block)
+		if ( !coverageMasks && !shearedViewsCheck( dataGlobal, viewIdsGlobal, fusionType ) )
+			return null;
 
 		// When sharding is enabled blockScaleString is null (the shard size factor
 		// determines the compute block size); otherwise it was defaulted above.
@@ -1076,6 +1100,70 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 		sc.close();
 
 		return null;
+	}
+
+	/**
+	 * The fusion of sheared (stage-scanned) views, checked once on the driver before anything is computed, with the
+	 * rules and the messages of multiview-reconstruction ({@link ShearedViews}, which the block-based fusion applies
+	 * itself to every block): the content-based fusion types are refused; {@code CLOSEST_PIXEL_WINS} is allowed but
+	 * warned about ({@code DEEPEST_INSIDE_WINS} is the rule for sheared tiles). Intensity correction coefficients are
+	 * applied to sheared views by the library (over the raw stack), nothing is to be said about them.
+	 * The warnings are logged once per run here ({@link ShearedViews#warnOnce}), so that the blocks do not repeat them
+	 * (on a cluster every executor still logs them once in its own log).
+	 *
+	 * @param data the dataset
+	 * @param viewIds the views that are fused
+	 * @param fusionType how the views are combined
+	 * @return {@code false} if the fusion is refused (the reason was printed)
+	 */
+	protected static boolean shearedViewsCheck( final SpimData2 data, final List< ViewId > viewIds, final FusionType fusionType )
+	{
+		// a new run: its warnings are logged again
+		ShearedViews.resetWarnings();
+
+		if ( !ShearedViews.anySheared( viewIds, data.getSequenceDescription().getViewDescriptions() ) )
+			return true;
+
+		final String refused = ShearedViews.refusal( fusionType );
+
+		if ( refused != null )
+		{
+			System.out.println( refused );
+			return false;
+		}
+
+		if ( fusionType == FusionType.CLOSEST_PIXEL_WINS )
+			ShearedViews.warnOnce( ShearedViews.closestPixelWinsWarning );
+
+		return true;
+	}
+
+	/**
+	 * The thin-plate-spline fusion is not available for sheared (stage-scanned) views: it works on split datasets, and
+	 * sheared views cannot be split yet.
+	 *
+	 * @param data the dataset
+	 * @return {@code null} if no view setup of the dataset (or of the dataset it was split from) is sheared, otherwise
+	 *         the message
+	 */
+	protected static String shearedViewsRefuseThinPlateSpline( final SpimData2 data )
+	{
+		final List< ViewSetup > setups = new ArrayList<>( data.getSequenceDescription().getViewSetupsOrdered() );
+
+		if ( data.getSequenceDescription().getImgLoader() instanceof SplitViewerImgLoader )
+			setups.addAll( ( ( SplitViewerImgLoader ) data.getSequenceDescription().getImgLoader() ).underlyingSequenceDescription().getViewSetupsOrdered() );
+
+		final List< ViewSetup > sheared = new ArrayList<>();
+
+		for ( final ViewSetup setup : setups )
+			if ( Shear.isSheared( setup ) )
+				sheared.add( setup );
+
+		if ( sheared.isEmpty() )
+			return null;
+
+		return "FusionMethod.THIN_PLATE_SPLINE: not available for sheared (stage-scanned) views yet, and " + sheared.size() + " of the view setups of this dataset are sheared (e.g. view setup " + sheared.get( 0 ).getId() +
+				"). The thin-plate-spline fusion needs a split dataset, and sheared views cannot be split yet. Please fuse with -fm AFFINE. Nothing was computed.";
 	}
 
 	/**

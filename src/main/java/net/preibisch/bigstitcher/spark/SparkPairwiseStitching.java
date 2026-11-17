@@ -53,6 +53,7 @@ import net.preibisch.bigstitcher.spark.abstractcmdline.AbstractRegistration;
 import net.preibisch.bigstitcher.spark.abstractcmdline.AbstractSelectableViews;
 import net.preibisch.bigstitcher.spark.util.Spark;
 import net.preibisch.bigstitcher.spark.util.Spark.SerializablePairwiseStitchingResult;
+import net.preibisch.bigstitcher.spark.util.ViewUtil;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.XmlIoSpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.stitchingresults.PairwiseStitchingResult;
@@ -75,7 +76,9 @@ import scala.Tuple2;
  * overlapping pair of groups one Spark task computes the phase-correlation shift at the given
  * downsampling ({@code --downsampling}), optionally with sub-pixel accuracy. The results are filtered
  * by correlation ({@code --minR}, {@code --maxR}) and by maximum shift, stored as the dataset's
- * pairwise stitching results and, unless this is a dry run, saved to the XML.
+ * pairwise stitching results and, unless this is a dry run, saved to the XML. Sheared (stage-scanned) views are
+ * refused: the phase correlation of BigStitcher is not expected to work on them (their images are padded with
+ * zeros and their pyramid levels are sheared against each other), they are aligned with interest points.
  */
 public class SparkPairwiseStitching extends AbstractSelectableViews
 {
@@ -131,6 +134,13 @@ public class SparkPairwiseStitching extends AbstractSelectableViews
 
 		if ( viewIdsGlobal == null || viewIdsGlobal.size() == 0 )
 			return null;
+
+		// sheared (stage-scanned) views: the phase correlation runs in BigStitcher, which does not know them
+		final String refused = ViewUtil.shearedViewsNotSupported( dataGlobal, viewIdsGlobal, "Pairwise stitching (stitching)",
+				"The phase correlation is not expected to work on sheared volumes. Please align sheared tiles with interest points (detect-interestpoints, match-interestpoints, solver), or select only views that are not sheared." );
+
+		if ( refused != null )
+			throw new IllegalArgumentException( refused );
 
 		System.out.println( "\nDebugging ViewDescriptions ... " );
 		for ( final ViewId v : viewIdsGlobal )

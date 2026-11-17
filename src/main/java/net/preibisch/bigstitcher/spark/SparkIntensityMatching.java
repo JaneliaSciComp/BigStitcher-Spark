@@ -22,6 +22,7 @@ import net.imglib2.RealInterval;
 import net.preibisch.bigstitcher.spark.abstractcmdline.AbstractSelectableViews;
 import net.preibisch.bigstitcher.spark.util.Import;
 import net.preibisch.bigstitcher.spark.util.Spark;
+import net.preibisch.bigstitcher.spark.util.ViewUtil;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.process.fusion.intensity.IntensityCorrection;
 import net.preibisch.mvrecon.process.fusion.intensity.ViewPairCoefficientMatches;
@@ -38,7 +39,8 @@ import util.URITools;
  * splits each view into a grid of {@code --numCoefficients} coefficient regions and matches the intensities
  * of overlapping regions with the chosen {@link IntensityMatchingMethod}. The resulting
  * {@link ViewPairCoefficientMatches} (and the coefficient grid size) are written to {@code --outputPath}
- * with {@link ViewPairCoefficientMatchesIO}.
+ * with {@link ViewPairCoefficientMatchesIO}. Sheared (stage-scanned) views are refused for now
+ * ({@link ViewUtil#shearedViewsNotSupported}): the matching would sample the padding of their images.
  */
 public class SparkIntensityMatching extends AbstractSelectableViews
 {
@@ -103,6 +105,14 @@ public class SparkIntensityMatching extends AbstractSelectableViews
 
 		if ( viewIdsGlobal == null || viewIdsGlobal.isEmpty() )
 			throw new IllegalArgumentException( "No ViewIds found." );
+
+		// sheared (stage-scanned) views: not yet, the intensity matching of multiview-reconstruction is being adapted to them
+		// (remove this refusal once it samples valid pixels only and the pairs below come from the extents of the views)
+		final String refused = ViewUtil.shearedViewsNotSupported( dataGlobal, viewIdsGlobal, "Intensity matching (match-intensities)",
+				"The images of sheared views are padded with zeros, which the matching would sample as data. Please select only views that are not sheared." );
+
+		if ( refused != null )
+			throw new IllegalArgumentException( refused );
 
 
 		// Global variables that need to be serialized for Spark as each job needs access to them

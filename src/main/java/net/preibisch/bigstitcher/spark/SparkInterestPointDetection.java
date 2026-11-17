@@ -46,8 +46,8 @@ import org.janelia.saalfeldlab.n5.universe.StorageFormat;
 import org.janelia.scicomp.n5.zstandard.ZstandardCompression;
 
 import mpicbg.spim.data.generic.sequence.BasicImgLoader;
+import mpicbg.spim.data.generic.sequence.BasicViewSetup;
 import mpicbg.spim.data.sequence.ImgLoader;
-import mpicbg.spim.data.sequence.MultiResolutionImgLoader;
 import mpicbg.spim.data.sequence.ViewDescription;
 import mpicbg.spim.data.sequence.ViewId;
 import net.imglib2.FinalInterval;
@@ -56,7 +56,8 @@ import net.imglib2.RandomAccessible;
 import net.imglib2.RandomAccessibleInterval;
 import net.imglib2.algorithm.gauss3.Gauss3;
 import net.imglib2.realtransform.AffineTransform3D;
-import net.imglib2.type.numeric.real.FloatType;
+import net.imglib2.type.numeric.integer.UnsignedByteType;
+import net.imglib2.util.ConstantUtils;
 import net.imglib2.util.Intervals;
 import net.imglib2.util.Pair;
 import net.imglib2.util.Util;
@@ -79,9 +80,7 @@ import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointFilter.Ax
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointFilter.Limit;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointsN5;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointsZarr;
-import net.preibisch.mvrecon.process.downsampling.Downsample;
 import net.preibisch.mvrecon.process.downsampling.DownsampleTools;
-import net.preibisch.mvrecon.process.downsampling.lazy.LazyDownsample2x;
 import net.preibisch.mvrecon.process.interestpointdetection.InterestPointTools;
 import net.preibisch.mvrecon.process.interestpointdetection.OverlappingRegions;
 import net.preibisch.mvrecon.process.interestpointdetection.NoiseFloor;
@@ -89,6 +88,9 @@ import net.preibisch.mvrecon.process.interestpointdetection.methods.dog.DoGImgLi
 import net.preibisch.mvrecon.process.interestpointdetection.methods.scalespace.DoGScaleSpace;
 import net.preibisch.mvrecon.process.interestpointdetection.methods.scalespace.ScaleSpaceParameters;
 import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.grouping.Group;
+import net.preibisch.mvrecon.process.validregion.BinaryMask;
+import net.preibisch.mvrecon.process.validregion.BlockValidity.Validity;
+import net.preibisch.mvrecon.process.validregion.ValidRegion;
 import picocli.CommandLine;
 import picocli.CommandLine.Option;
 import scala.Tuple2;
@@ -108,6 +110,14 @@ import util.URITools;
  * point store ({@code interestpoints.zarr}, {@link InterestPointsZarr#stagePoints}); the driver registers the entries of
  * {@code --label} in the XML (after dropping the references to a label of that name) and its XML save commits them, unless
  * this is a dry run.
+ * <p>
+ * Views are opened with multiview-reconstruction's {@code DownsampleTools.openAndDownsampleDetailed} and detected inside
+ * their valid region ({@link ValidRegion}), as its own drivers ({@code DoG}, {@code ScaleSpace}) do. For an ordinary view
+ * that is everything and nothing differs from a detection without a mask. The image of a sheared (stage-scanned) view
+ * is its canvas, the raw stack padded with zeros: the Gaussians are computed from the pixels of the raw stack only, no
+ * detection lies next to the padding, the noise floor is estimated inside the raw stack, blocks without a valid pixel
+ * get no task, and the share of a region in {@code --maxSpots} ({@code --maxSpotsPerOverlap}) is the number of its
+ * valid pixels.
  */
 public class SparkInterestPointDetection extends AbstractSelectableViews implements Callable<Void>, Serializable
 {
@@ -238,6 +248,17 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 		if ( viewIdsGlobal == null || viewIdsGlobal.size() == 0 )
 			return null;
 
+		// the median-filtered background of --medianFilter is computed from the image as it is loaded, for a sheared
+		// (stage-scanned) view the canvas with its zero padding: the normalization would be wrong along its slanted faces
+		if ( this.medianFilter != null && this.medianFilter > 0 )
+		{
+			final String refused = ViewUtil.shearedViewsNotSupported( dataGlobal, viewIdsGlobal, "--medianFilter",
+					"The median-filtered background would be computed from images that are padded with zeros. Please run without --medianFilter, or select only views that are not sheared." );
+
+			if ( refused != null )
+				throw new IllegalArgumentException( refused );
+		}
+
 		// Global variables that need to be serialized for Spark as each job needs access to them
 		final int[] blockSize = Import.csvStringToIntArray(blockSizeString);
 		final URI xmlURI = this.xmlURI;
@@ -331,6 +352,10 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 		final ArrayList< Pair< ViewId, Interval > > toProcess = new ArrayList<>();
 		final HashMap< ViewId, long[] > downsampledDimensions = new HashMap<>();
 
+		// the valid region of the opened image of every view that has one that is not the whole image (a sheared view, whose
+		// image is padded with zeros); views without an entry are processed as always
+		final HashMap< ViewId, ValidRegion > validRegions = new HashMap<>();
+
 		// assemble all pairs for parallelization with Spark: (view, partner) when only the overlapping regions are processed
 		// (OverlappingRegions of multiview-reconstruction, as the GUI's "Only in regions overlapping other views": the partners are
 		// the other selected views whose bounding boxes intersect the view's, with --onlyCompareOverlapTiles only the other volumes
@@ -356,7 +381,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 		final JavaRDD<Tuple2<ViewId, ViewId>> metadataJobsSpark = sc.parallelize( metadataJobs, Math.min( Spark.maxPartitions, metadataJobs.size() ) );
 
-		final JavaRDD< ArrayList< Tuple4< ViewId, long[], long[], long[] > > > metadataJobRDD = metadataJobsSpark.map( metaData ->
+		final JavaRDD< ArrayList< Tuple4< ViewId, long[], long[], OpenedView > > > metadataJobRDD = metadataJobsSpark.map( metaData ->
 		{
 			final SpimData2 dataLocal = Spark.getSparkJobSpimData2( xmlURI );
 
@@ -373,13 +398,18 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 			// load mipmap transform and bounds
 			// TODO: can we load the dimensions without (Virtually) opening the image?
-			final Pair<RandomAccessibleInterval, AffineTransform3D> input = openAndDownsample(
+			final DownsampleTools.Opened opened = openAndDownsample(
 					imgLoader,
 					vd,
 					ds,
 					true );
 
-			final ArrayList< Tuple4< ViewId, long[], long[], long[] > > resultIntervals = new ArrayList<>();
+			final Pair<RandomAccessibleInterval, AffineTransform3D> input = new ValuePair<>( opened.img, opened.mipmapTransform );
+
+			// how the image was opened: what the driver needs for the valid region of the view
+			final OpenedView openedView = new OpenedView( opened );
+
+			final ArrayList< Tuple4< ViewId, long[], long[], OpenedView > > resultIntervals = new ArrayList<>();
 
 			if ( overlappingOnly )
 			{
@@ -388,11 +418,11 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 				final Interval intersection = OverlappingRegions.intersection( dataLocal, metaData._1(), metaData._2(), new FinalInterval( input.getA() ), input.getB() );
 
 				if ( intersection != null )
-					resultIntervals.add( new Tuple4<>( metaData._1(), intersection.minAsLongArray(), intersection.maxAsLongArray(), input.getA().dimensionsAsLongArray() ) );
+					resultIntervals.add( new Tuple4<>( metaData._1(), intersection.minAsLongArray(), intersection.maxAsLongArray(), openedView ) );
 			}
 			else
 			{
-				resultIntervals.add( new Tuple4<>( metaData._1(), input.getA().minAsLongArray(), input.getA().maxAsLongArray(), input.getA().dimensionsAsLongArray() ));
+				resultIntervals.add( new Tuple4<>( metaData._1(), input.getA().minAsLongArray(), input.getA().maxAsLongArray(), openedView ));
 			}
 
 			return resultIntervals;
@@ -408,7 +438,18 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 					final String key = Group.pvid( md._1() ) + Arrays.toString( md._2() ) + Arrays.toString( md._3() );
 					if ( seenIntervals.add( key ) )
 						toProcess.add(new ValuePair<ViewId, Interval>(md._1(), new FinalInterval(md._2(), md._3())));
-					downsampledDimensions.put(md._1(), md._4());
+					downsampledDimensions.put(md._1(), md._4().dimensions());
+
+					if ( !validRegions.containsKey( md._1() ) )
+					{
+						final ValidRegion valid = md._4().validRegion( dataGlobal.getSequenceDescription().getViewSetups().get( md._1().getViewSetupId() ) );
+
+						if ( !valid.isEverything() )
+						{
+							validRegions.put( md._1(), valid );
+							System.out.println( Group.pvid( md._1() ) + " is detected inside its valid region only (a sheared view: the footprint of the raw stack in the image)" );
+						}
+					}
 				}));
 
 		// a region inside another one of the same view adds nothing but its own blocks (the corner a diagonal neighbour covers
@@ -430,15 +471,20 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 		long maxIntervalSize = 0;
 
+		// the size of every region in pixels (--maxSpotsPerOverlap shares --maxSpots by it): of a view with a valid region
+		// (a sheared view) the valid pixels of the region, the padding of its image does not count
+		final ArrayList< Long > regionSizes = new ArrayList<>();
+
 		if ( overlappingOnly )
 		{
 			for ( final Pair<ViewId, Interval> pair : toProcess )
 			{
-				final long size = ViewUtil.size( pair.getB() );
+				final long size = regionSize( validRegions.get( pair.getA() ), pair.getB() );
 	
 				//System.out.println( "intersectionBoxes=" + Util.printInterval( intersectionBoxes ) );
 				//System.out.println( "intersection=" + Util.printInterval( interval ) + ", size (#px)=" + size );
 	
+				regionSizes.add( size );
 				maxIntervalSize = Math.max( maxIntervalSize, size );
 			}
 		}
@@ -450,13 +496,25 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 		System.out.println( "The following intervals will be processed:");
 
+		// blocks without a valid pixel get no task
+		final long[] numDropped = new long[ 1 ];
+
 		for ( final Pair< ViewId, Interval > pair : toProcess )
 		{
 			final List<long[][]> grid = Grid.create( pair.getB().dimensionsAsLongArray(), blockSize );
 			final long[] intervalOffset = pair.getB().minAsLongArray();
 			final ViewId viewId = new ViewId( pair.getA().getTimePointId(), pair.getA().getViewSetupId() );
+			final ValidRegion valid = validRegions.get( pair.getA() );
+			final long numDroppedBefore = numDropped[ 0 ];
 
 			grid.forEach( gridEntry -> {
+				// a detection needs a valid pixel: a block that lies in the padding of the image of a sheared view has none
+				if ( valid != null && valid.validity( blockInterval( intervalOffset, gridEntry ) ) == Validity.ALL_INVALID )
+				{
+					++numDropped[ 0 ];
+					return;
+				}
+
 				sparkProcess.add( new Tuple3<>( viewId, intervalOffset, gridEntry ) );
 
 				final long[] superBlockMin = new long[ intervalOffset.length ];
@@ -479,9 +537,13 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 				System.out.println( "Processing " + Group.pvid(pair.getA()) + ", " + Util.printInterval( new FinalInterval(superBlockMin, superBlockMax) ) + " of full interval " + Util.printInterval( pair.getB() ) );
 			});
+
+			if ( valid != null )
+				System.out.println( Group.pvid(pair.getA()) + ": " + ( numDropped[ 0 ] - numDroppedBefore ) + " of the " + grid.size() + " blocks of " + Util.printInterval( pair.getB() ) + " hold no valid pixel (they lie outside the raw stack of the sheared view) and are not processed." );
 		}
 
-		System.out.println( "Total number of jobs for interest point detection: " + sparkProcess.size() );
+		System.out.println( "Total number of jobs for interest point detection: " + sparkProcess.size() +
+				( validRegions.isEmpty() ? "" : " (" + numDropped[ 0 ] + " blocks without a valid pixel dropped, in the padding of the images of " + validRegions.size() + " sheared view(s))" ) );
 
 		if ( sparkProcess.size() == 0 )
 		{
@@ -531,11 +593,17 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 			// Note: virtual downsampling uses LazyDownsample2x which produces slightly different
 			// results than Downsample.simple2x used by non-Spark DoG.java (typically ±1 point)
 			//
-			final Pair<RandomAccessibleInterval, AffineTransform3D> input = openAndDownsample(
+			final DownsampleTools.Opened opened = openAndDownsample(
 						data.getSequenceDescription().getImgLoader(),
 						vd,
 						new long[] { downsampleX, downsampleY, downsampleZ },
 						true );
+
+			final Pair<RandomAccessibleInterval, AffineTransform3D> input = new ValuePair<>( opened.img, opened.mipmapTransform );
+
+			// where the pixels of the opened image may be used: everything (no mask) unless the view is sheared (must match DoG.java and ScaleSpace.java)
+			final ValidRegion valid = ValidRegion.of( vd, opened );
+			final RandomAccessible mask = ValidRegion.detectionMask( valid );
 
 			System.out.println( "Processing " + Group.pvid(viewId) + ", " + Util.printInterval( processInterval ) + " of full interval " + Util.printInterval( input.getA() ) );
 
@@ -548,8 +616,10 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 				final int maxKernelSize = prefetchHalo( method, sigma, anisotropy, input.getA().numDimensions(), steps, octaves, new FinalInterval( input.getA() ) );
 
 				// here we put in the inverse mipmap transform and pretend its a fusion so we can re-use Tobi's code
-				// that finds which blocks need to be prefetched from an input image
-				final List< PrefetchPixel< ? > > prefetchBlocks = ViewUtil.findOverlappingBlocks( data, viewId, processInterval, input.getB().inverse(), maxKernelSize );
+				// that finds which blocks need to be prefetched from an input image: the blocks of the pyramid level that was
+				// opened (for a sheared view those of the raw image below its canvas, the padding has none), expanded by the
+				// reach of the Gaussians in pixels of that level
+				final List< PrefetchPixel< ? > > prefetchBlocks = ViewUtil.findOverlappingBlocks( data, viewId, processInterval, input.getB().inverse(), prefetchExpansion( maxKernelSize, opened.halvings ), opened.level );
 
 				System.out.println( "Prefetching " + prefetchBlocks.size() + " blocks for " + Group.pvid(viewId) + ", " + Util.printInterval( processInterval ) );
 
@@ -586,7 +656,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 							(RandomAccessible)Views.extendMirrorSingle( inputImage ), // the entire image, extended to infinity (must match ScaleSpace.java)
 							new FinalInterval( input.getA() ),
 							processInterval,
-							null, // mask
+							mask, // null for a view without a mask
 							scaleSpaceParameters( sigma, threshold, steps, octaves, finestLevel, localization, findMin, findMax, minIntensity, maxIntensity, anisotropy ),
 							service );
 					ips = detected;
@@ -596,7 +666,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 					@SuppressWarnings("unchecked")
 					final ArrayList< InterestPoint > detected = DoGImgLib2.computeDoG(
 							(RandomAccessible)Views.extendMirrorSingle( inputImage ), // the entire image, extended to infinity (must match DoG.java)
-							null, // mask
+							mask, // null for a view without a mask
 							processInterval,
 							sigma,
 							anisotropy,
@@ -666,11 +736,12 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 		for ( final Tuple3<ViewId, long[][], String> tuple : results )
 			blocksPerViewId.computeIfAbsent( tuple._1(), k -> new ArrayList<>() ).add( tuple );
 
-		// serializable copies for the Spark tasks (Interval is not Serializable, maxIntervalSize is not effectively final)
-		final ArrayList< Tuple2< ViewId, long[][] > > toProcessSerialized = new ArrayList<>();
+		// serializable copies for the Spark tasks (Interval is not Serializable, maxIntervalSize is not effectively final),
+		// with the size of each region (only known and used with --overlappingOnly, see regionSizes)
+		final ArrayList< Tuple3< ViewId, long[][], Long > > toProcessSerialized = new ArrayList<>();
 
-		for ( final Pair< ViewId, Interval > p : toProcess )
-			toProcessSerialized.add( new Tuple2<>( p.getA(), Spark.serializeInterval( p.getB() ) ) );
+		for ( int i = 0; i < toProcess.size(); ++i )
+			toProcessSerialized.add( new Tuple3<>( toProcess.get( i ).getA(), Spark.serializeInterval( toProcess.get( i ).getB() ), regionSizes.isEmpty() ? 0L : regionSizes.get( i ) ) );
 
 		final long maxIntervalSizeFinal = maxIntervalSize;
 
@@ -705,11 +776,11 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 			// we need to filter per overlap before combining
 			if ( maxSpotsPerOverlap && maxSpots > 0 )
 			{
-				// find all intervals of this view, then assign points to it
-				final List< Tuple2< Interval, List< InterestPoint > > > intervalData = new ArrayList<>();
+				// find all intervals of this view, then assign points to it (with the size of the interval)
+				final List< Tuple3< Interval, List< InterestPoint >, Long > > intervalData = new ArrayList<>();
 
 				// for each toProcess block do
-				for ( final Tuple2< ViewId, long[][] > p : toProcessSerialized )
+				for ( final Tuple3< ViewId, long[][], Long > p : toProcessSerialized )
 				{
 					if ( p._1().equals( viewId ) )
 					{
@@ -721,7 +792,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 							if ( Intervals.contains( toProcessInterval, intervalsList.get( l ) ) )
 								ipsBlock.addAll( ipsList.get( l ) );
 
-						intervalData.add( new Tuple2<>( toProcessInterval, ipsBlock ) );
+						intervalData.add( new Tuple3<>( toProcessInterval, ipsBlock, p._3() ) );
 					}
 				}
 
@@ -729,9 +800,10 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 				ipsList.clear();
 
 				// now filter each interval of each view
-				for ( final Tuple2< Interval, List< InterestPoint > > tuple : intervalData )
+				for ( final Tuple3< Interval, List< InterestPoint >, Long > tuple : intervalData )
 				{
-					final int myMaxSpots = (int)Math.round( maxSpots * ( (double)ViewUtil.size( tuple._1() ) /(double)maxIntervalSizeFinal ) );
+					// the share of the interval: its size relative to the largest one (of a sheared view its valid pixels)
+					final int myMaxSpots = (int)Math.round( maxSpots * ( (double)tuple._3() /(double)maxIntervalSizeFinal ) );
 
 					if ( myMaxSpots > 0 && myMaxSpots < tuple._2().size() )
 					{
@@ -768,7 +840,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 						data.getSequenceDescription().getImgLoader(),
 						vdMerge,
 						new long[] { downsampleX, downsampleY, downsampleZ },
-						true ).getB();
+						true ).mipmapTransform;
 				final int before = myIps.size();
 
 				// the octave of a point follows from its sigma, which was scaled to full resolution with DownsampleTools.sigmaScale
@@ -1021,13 +1093,20 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 			if ( !vd.isPresent() )
 				return new Tuple2<>( viewId, (double[])null );
 
-			final Pair<RandomAccessibleInterval, AffineTransform3D> input = openAndDownsample( data.getSequenceDescription().getImgLoader(), vd, downsampling, true );
+			final DownsampleTools.Opened opened = openAndDownsample( data.getSequenceDescription().getImgLoader(), vd, downsampling, true );
+			final Pair<RandomAccessibleInterval, AffineTransform3D> input = new ValuePair<>( opened.img, opened.mipmapTransform );
+
+			// where the pixels of the opened image may be used: everything (no mask) unless the view is sheared; the floor of
+			// such a view is estimated inside its valid region (as NoiseFloor.estimate for views does)
+			final ValidRegion valid = ValidRegion.of( vd, opened );
 			final ExecutorService service = Threads.createFixedExecutorService( 1 );
 
 			try
 			{
 				@SuppressWarnings("unchecked")
-				final NoiseFloor.Estimate e = NoiseFloor.estimate( (RandomAccessibleInterval)input.getA(), minIntensity, maxIntensity, sigma, k, anisotropyOf( method, vd, input.getB(), anisotropyZ ), service );
+				final NoiseFloor.Estimate e = valid.isEverything() ?
+						NoiseFloor.estimate( (RandomAccessibleInterval)input.getA(), minIntensity, maxIntensity, sigma, k, anisotropyOf( method, vd, input.getB(), anisotropyZ ), service ) :
+						NoiseFloor.estimate( (RandomAccessibleInterval)input.getA(), valid, minIntensity, maxIntensity, sigma, k, anisotropyOf( method, vd, input.getB(), anisotropyZ ), NoiseFloor.defaultNumBlocks, NoiseFloor.defaultBlockSize, NoiseFloor.defaultSeed, service );
 
 				System.out.println( "noise floor of " + Group.pvid( viewId ) + ": " + e );
 
@@ -1057,13 +1136,14 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 		return threshold;
 	}
 
-	// TODO: this has been pushed up to the multiview-reconstruction code, use new version
 	/**
-	 * Opens a view and downsamples it by the given factors	// TODO: this has been pushed up to the multiview-reconstruction code, use new version
-	/**
-	 * Opens a view and downsamples it by the given factors, reading the closest suitable pre-computed
-	 * level if the loader is a {@link MultiResolutionImgLoader} and downsampling the remainder 2x per
-	 * step and dimension.
+	 * Opens a view and downsamples it by the given factors with multiview-reconstruction's
+	 * {@code DownsampleTools.openAndDownsampleDetailed}, the method its own detections open a view with: the closest
+	 * suitable pre-computed level is read if the loader is a multi-resolution loader and the remainder is downsampled
+	 * 2x per step and dimension; for a sheared (stage-scanned) view a level that is skewed by more than the limit of the
+	 * detection ({@code DownsampleTools.defaultMaxDetectionSkew}) is not read, but a finer one. Until 2026-11-17 this
+	 * class had its own copy of that method. What is kept of it: a missing image loader or setup image loader is
+	 * reported with a message that says what to look for.
 	 *
 	 * @param imgLoader the image loader of the dataset
 	 * @param vd the view to open
@@ -1071,147 +1151,157 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 	 *            expected to be powers of two
 	 * @param virtualDownsampling if {@code true} the remaining downsampling is done lazily and
 	 *            block-wise ({@code LazyDownsample2x}), otherwise eagerly ({@code Downsample.simple2x})
-	 * @return the downsampled image and the transformation that maps its pixel coordinates to the
-	 *         full-resolution pixel coordinates of the view
+	 * @return the downsampled image, the transformation that maps its pixel coordinates to the
+	 *         full-resolution pixel coordinates of the view, the pyramid level that was read and how
+	 *         often each dimension was halved after that (what the valid region of the image and the
+	 *         prefetching need)
 	 */
-	public static Pair<RandomAccessibleInterval, AffineTransform3D> openAndDownsample(
+	public static DownsampleTools.Opened openAndDownsample(
 			final BasicImgLoader imgLoader,
 			final ViewId vd,
 			final long[] downsampleFactors,
 			final boolean virtualDownsampling )
 	{
-		final AffineTransform3D mipMapTransform = new AffineTransform3D();
-
-		final RandomAccessibleInterval img = openAndDownsample(imgLoader, vd, mipMapTransform, downsampleFactors, false, virtualDownsampling );
-
-		return new ValuePair<RandomAccessibleInterval, AffineTransform3D>( img, mipMapTransform );
-	}
-
-	// TODO: this has been pushed up to the multiview-reconstruction code, use new version
-	protected static final int[] ds = { 1, 2, 4, 8, 16, 32, 64, 128 };
-	private static RandomAccessibleInterval openAndDownsample(
-			final BasicImgLoader imgLoader,
-			final ViewId vd,
-			final AffineTransform3D mipMapTransform,
-			long[] downsampleFactors,
-			final boolean transformOnly, // only for ImgLib1 legacy code
-			final boolean virtualDownsampling )
-	{
 		if ( imgLoader == null )
 			throw new RuntimeException( "ImgLoader is null for " + vd + ". The image loader failed to instantiate - check earlier log output for 'ERROR: cannot instantiate' messages." );
 
-		long dsx = downsampleFactors[0];
-		long dsy = downsampleFactors[1];
-		long dsz = (downsampleFactors.length > 2) ? downsampleFactors[ 2 ] : 1;
+		if ( imgLoader.getSetupImgLoader( vd.getViewSetupId() ) == null )
+			throw new RuntimeException( "SetupImgLoader is null for " + Group.pvid( vd ) + ", this should not happen!" );
 
-		RandomAccessibleInterval input = null;
-
-		if ( ( dsx > 1 || dsy > 1 || dsz > 1 ) && MultiResolutionImgLoader.class.isInstance( imgLoader ) )
-		{
-			MultiResolutionImgLoader mrImgLoader = ( MultiResolutionImgLoader ) imgLoader;
-
-			double[][] mipmapResolutions = mrImgLoader.getSetupImgLoader( vd.getViewSetupId() ).getMipmapResolutions();
-
-			int bestLevel = 0;
-			for ( int level = 0; level < mipmapResolutions.length; ++level )
-			{
-				double[] factors = mipmapResolutions[ level ];
-				
-				// this fails if factors are not ints
-				final int fx = (int)Math.round( factors[ 0 ] );
-				final int fy = (int)Math.round( factors[ 1 ] );
-				final int fz = (int)Math.round( factors[ 2 ] );
-				
-				if ( fx <= dsx && fy <= dsy && fz <= dsz && contains( fx, ds ) && contains( fy, ds ) && contains( fz, ds ) )
-					bestLevel = level;
-			}
-
-			final int fx = (int)Math.round( mipmapResolutions[ bestLevel ][ 0 ] );
-			final int fy = (int)Math.round( mipmapResolutions[ bestLevel ][ 1 ] );
-			final int fz = (int)Math.round( mipmapResolutions[ bestLevel ][ 2 ] );
-
-			if ( mipMapTransform != null )
-				mipMapTransform.set( mrImgLoader.getSetupImgLoader( vd.getViewSetupId() ).getMipmapTransforms()[ bestLevel ] );
-
-			dsx /= fx;
-			dsy /= fy;
-			dsz /= fz;
-
-			if ( !transformOnly )
-			{
-				if ( mrImgLoader.getSetupImgLoader( vd.getViewSetupId() ) == null )
-					throw new RuntimeException( "SetupImgLoader is null for " + Group.pvid( vd ) + ", this should not happen!" );
-
-				input = mrImgLoader.getSetupImgLoader( vd.getViewSetupId() ).getImage( vd.getTimePointId(), bestLevel );
-			}
-		}
-		else
-		{
-			if ( !transformOnly )
-			{
-				if ( imgLoader.getSetupImgLoader( vd.getViewSetupId() ) == null )
-					throw new RuntimeException( "BasicSetupImgLoader is null for " + Group.pvid( vd ) + ", this should not happen!" );
-
-				input = imgLoader.getSetupImgLoader( vd.getViewSetupId() ).getImage( vd.getTimePointId() );
-			}
-
-			if ( mipMapTransform != null )
-				mipMapTransform.identity();
-		}
-
-		if ( mipMapTransform != null )
-		{
-			// the additional downsampling (performed below)
-			final AffineTransform3D additonalDS = new AffineTransform3D();
-			additonalDS.set( dsx, 0.0, 0.0, 0.0, 0.0, dsy, 0.0, 0.0, 0.0, 0.0, dsz, 0.0 );
-
-			// we need to concatenate since when correcting for the downsampling we first multiply by whatever
-			// the manual downsampling did, and just then by the scaling+offset of the HDF5
-			//
-			// Here is an example of what happens (note that the 0.5 pixel shift is not changed)
-			// HDF5 MipMap Transform   (2.0, 0.0, 0.0, 0.5, 0.0, 2.0, 0.0, 0.5, 0.0, 0.0, 2.0, 0.5)
-			// Additional Downsampling (4.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0)
-			// Resulting model         (8.0, 0.0, 0.0, 0.5, 0.0, 8.0, 0.0, 0.5, 0.0, 0.0, 4.0, 0.5)
-			mipMapTransform.concatenate( additonalDS );
-		}
-
-		if ( !transformOnly )
-		{
-			if ( virtualDownsampling )
-			{
-				for ( ;dsx > 1; dsx /= 2 )
-					input = LazyDownsample2x.init( Views.extendBorder( input ), input, new FloatType(), DoGImgLib2.blockSize, 0 );
-
-				for ( ;dsy > 1; dsy /= 2 )
-					input = LazyDownsample2x.init( Views.extendBorder( input ), input, new FloatType(), DoGImgLib2.blockSize, 1 );
-
-				for ( ;dsz > 1; dsz /= 2 )
-					input = LazyDownsample2x.init( Views.extendBorder( input ), input, new FloatType(), DoGImgLib2.blockSize, 2 );
-			}
-			else
-			{
-				// note: every pixel is read exactly once, therefore caching the virtual input would not give any advantages
-				for ( ;dsx > 1; dsx /= 2 )
-					input = Downsample.simple2x( input, new boolean[]{ true, false, false } );
-
-				for ( ;dsy > 1; dsy /= 2 )
-					input = Downsample.simple2x( input, new boolean[]{ false, true, false } );
-
-				for ( ;dsz > 1; dsz /= 2 )
-					input = Downsample.simple2x( input, new boolean[]{ false, false, true } );
-			}
-		}
-
-		return input;
+		return DownsampleTools.openAndDownsampleDetailed( imgLoader, vd, downsampleFactors, virtualDownsampling );
 	}
 
-	private static final boolean contains( final int i, final int[] values )
+	/**
+	 * How a view was opened for the detection: {@code DownsampleTools.Opened} without the image, which a metadata task
+	 * sends to the driver. It is all that the valid region of the opened image is computed from, so the driver can
+	 * plan with the valid region of every view (which blocks hold valid pixels, how many a region has) without
+	 * opening an image itself.
+	 */
+	protected static class OpenedView implements Serializable
 	{
-		for ( final int j : values )
-			if ( i == j )
-				return true;
+		private static final long serialVersionUID = 6187492057340912745L;
 
-		return false;
+		/** the interval of the opened image */
+		final long[] min, max;
+
+		/** the pyramid level that was read, its downsampling factors and its size */
+		final int level;
+		final double[] levelFactors;
+		final long[] levelSize;
+
+		/** how often each dimension was halved after the level was read */
+		final int[] halvings;
+
+		OpenedView( final DownsampleTools.Opened opened )
+		{
+			this.min = opened.img.minAsLongArray();
+			this.max = opened.img.maxAsLongArray();
+			this.level = opened.level;
+			this.levelFactors = opened.levelFactors;
+			this.levelSize = opened.levelSize;
+			this.halvings = opened.halvings;
+		}
+
+		/** @return the size of the opened image */
+		long[] dimensions()
+		{
+			return new FinalInterval( min, max ).dimensionsAsLongArray();
+		}
+
+		/**
+		 * @param setup the view setup of the view (its shear)
+		 * @return the valid region of the opened image of the view ({@code ValidRegion.of}; the image itself is not
+		 *         needed for it, an image without data of the same interval stands in)
+		 */
+		ValidRegion validRegion( final BasicViewSetup setup )
+		{
+			return ValidRegion.of( setup, new DownsampleTools.Opened(
+					ConstantUtils.constantRandomAccessibleInterval( new UnsignedByteType(), new FinalInterval( min, max ) ),
+					new AffineTransform3D(),
+					level,
+					levelFactors,
+					levelSize,
+					halvings ) );
+		}
+	}
+
+	/**
+	 * The block of a grid entry in the pixels of the opened image, as its task processes it
+	 *
+	 * @param intervalOffset the first pixel of the interval the grid was made for
+	 * @param gridEntry the grid entry ({@code Grid.create}: offset, size, ...)
+	 * @return the block
+	 */
+	protected static Interval blockInterval( final long[] intervalOffset, final long[][] gridEntry )
+	{
+		final long[] min = new long[ intervalOffset.length ];
+		final long[] max = new long[ intervalOffset.length ];
+
+		for ( int d = 0; d < min.length; ++d )
+		{
+			min[ d ] = gridEntry[ 0 ][ d ] + intervalOffset[ d ];
+			max[ d ] = min[ d ] + gridEntry[ 1 ][ d ] - 1;
+		}
+
+		return new FinalInterval( min, max );
+	}
+
+	/**
+	 * The size of a region of an opened image in pixels, by which regions share {@code --maxSpots}
+	 * ({@code --maxSpotsPerOverlap}): the number of its pixels, for a view with a valid region (a sheared view, whose
+	 * image is padded with zeros) the number of its valid pixels.
+	 *
+	 * @param valid the valid region of the opened image, {@code null} if the whole image is valid
+	 * @param region the region
+	 * @return the number of pixels of the region that hold data
+	 */
+	protected static long regionSize( final ValidRegion valid, final Interval region )
+	{
+		if ( valid == null || valid.isEverything() )
+			return ViewUtil.size( region );
+
+		long size = 0;
+
+		// slabs of planes, each with the box of its valid pixels; in tiles, of which only those the border of the valid region crosses are read
+		for ( final Interval box : valid.cover( 16 ) )
+		{
+			final Interval part = Intervals.intersect( box, region );
+
+			if ( Intervals.isEmpty( part ) )
+				continue;
+
+			for ( final FinalInterval tile : BinaryMask.tiles( part, new int[] { 256, 256, 16 } ) )
+			{
+				final Validity validity = valid.validity( tile );
+
+				if ( validity == Validity.ALL_VALID )
+					size += Intervals.numElements( tile );
+				else if ( validity == Validity.MIXED )
+					for ( final byte b : valid.read( tile ) )
+						size += b;
+			}
+		}
+
+		return size;
+	}
+
+	/**
+	 * By how many pixels of the pyramid level that was read a block is expanded for prefetching: the reach of the
+	 * Gaussians in pixels of the opened image, and if the image was halved on the fly after the level was read, that
+	 * reach and the centred 3-tap kernel of every halving in pixels of the level
+	 *
+	 * @param halo the reach of the Gaussians in pixels of the opened image ({@link #prefetchHalo})
+	 * @param halvings how often each dimension was halved on the fly ({@code DownsampleTools.Opened.halvings})
+	 * @return the expansion in pixels of the level
+	 */
+	protected static int prefetchExpansion( final int halo, final int[] halvings )
+	{
+		int max = 0;
+
+		for ( final int h : halvings )
+			max = Math.max( max, h );
+
+		return max == 0 ? halo : ( halo + 1 ) << max;
 	}
 
 	public static void main(final String... args)

@@ -24,6 +24,8 @@ mvn clean install -DskipTests
 - `process.splitting.*` — `SplitOctTree`, `SplitView`, `SplitResult`, `ConsensusSetCriterion`, `CrossViewCorrespondenceCriterion`, `OctTreeSplitCriterion`, `SplitDistributeEvenly`, `SplittingTools`
 - `process.interestpointregistration.{global.*, pairwise.constellation.*, TransformationTools}`
 - `process.interestpointdetection.{NoiseFloor, InterestPointTools, OverlappingRegions, methods.dog.DoGImgLib2, methods.scalespace.{DoGScaleSpace, ScaleSpaceParameters}}` — detection per block, the overlapping regions and their combine (`--overlappingOnly`), the noise-floor threshold, the cross-block duplicate merge of the scale space
+- `process.downsampling.DownsampleTools` (`openAndDownsampleDetailed` + `Opened`, `openDownsampled2`) and `process.validregion.{ValidRegion, BinaryMask, BlockValidity}` — how the detection opens a view and where its pixels may be used (sheared views), the level the fusion opens (prefetch)
+- `process.fusion.blk.ShearedViews` + `fiji.spimdata.{shear.*, ViewExtent, imgloaders.shear.*}` — sheared (stage-scanned) views: refusals and warnings of the fusion, the shear of a view setup, the extent of a view, the loader of the canvas
 - `fiji.plugin.Filter_Detections` + `fiji.spimdata.interestpoints.{InterestPointFilter, VirtualFilteredInterestPoints}` — filtered labels (`filter-interestpoints`, `clear-interestpoints`, `split-images`)
 - `fiji.spimdata.{SpimData2, XmlIoSpimData2, imgloaders.AllenOMEZarrLoader, imgloaders.splitting.*, interestpoints.*}`
 - `util.URITools` — used everywhere for URI parsing and `instantiateN5Writer`
@@ -257,9 +259,91 @@ setup attribute (`spimdata.shear.Shear`, read with `Shear.of( setup )`), the lef
   fallback for a view setup without a size too now) and `HeadlessBdvRenderer.estimateDisplayRange` (samples of a sheared view only
   inside its extent; the padding gave a lower percentile of 0); `ApplyTransformation.transformedCenter`. Through mvr without a
   change here: pair selection (`SimpleBoundingBoxOverlap`, exact), weak links, the fused bounding box. For ordinary views every
-  one of these computes what it did. NOT changed yet: the prefetch (`OverlappingBlocks`, `ViewUtil.findOverlappingBlocks`; its
-  first test inherits the extent box through `getTransformedBoundingBox`), `SparkInterestPointDetection`, the intensity commands,
-  `SparkFusion`'s split/TPS code.
+  one of these computes what it did. The prefetch, the detection and the fusion's refusals came with the second package (below);
+  `SparkFusion`'s split/TPS code still takes the sizes of the view setups (the canvas), which never meets a sheared view because
+  the thin-plate-spline fusion refuses them.
+- **`detect-interestpoints` on the valid region** (second package, 2026-11-17; design 8 and 12.1). The driver's own copy of
+  `openAndDownsample` is gone: `SparkInterestPointDetection.openAndDownsample` checks for a missing (setup) image loader (the
+  one thing the copy did that mvr's method does not: a message instead of a NullPointerException) and returns mvr's
+  `DownsampleTools.openAndDownsampleDetailed` (`Opened`: image, mipmap transform, the level that was read, the halvings on the
+  fly), so the level choice and the skew limit (`defaultMaxDetectionSkew` 20 degrees: a level of a sheared view that is skewed
+  more is replaced by the next finer one, halved on the fly) are the library's. Every task builds `ValidRegion.of( vd, opened )`
+  and hands `ValidRegion.detectionMask( valid )` to `DoGImgLib2.computeDoG` / `DoGScaleSpace.computeDoGScaleSpace`, as mvr's
+  `DoG` / `ScaleSpace` do: null for an ordinary view (the code path without a mask: the 22 option sets of the before/after dump,
+  6,228 points, are bit-identical, and `testOrdinaryViewsAreDetectedWithoutMask` pins it), the footprint of the raw stack for a
+  sheared one (masked blur, no peak next to the padding, intensities from valid pixels). The intensity range is always the
+  user's (`-i0` / `-i1` are required), so nothing is computed per view. `--noiseFactor`: `NoiseFloor.estimate( image, valid, ... )`
+  with the defaults, i.e. the floor inside the valid region (the same number as mvr's `NoiseFloor.estimate` for views).
+  **Planning on the driver without opening images:** a metadata task returns an `OpenedView` (interval, level, level factors, level
+  size, halvings: `Opened` without the image), from which the driver rebuilds the valid region (`OpenedView.validRegion( setup )`:
+  `ValidRegion.of` with a constant image of that interval, since mvr has no `ValidRegion.of` without an opened image). Grid
+  blocks with `valid.validity( block ) == ALL_INVALID` get no task (logged per region and in the "Total number of jobs" line;
+  exact: a peak needs a valid pixel, in every octave); `regionSize( valid, region )` counts the valid pixels of a region (through
+  `valid.cover( 16 )` and `BinaryMask.tiles`, only tiles the border crosses are read; mvr has no count) and is what
+  `--maxSpotsPerOverlap` shares `--maxSpots` by (sent to the per-view task with the region, `ViewUtil.size` for ordinary views).
+  `--overlappingOnly`: the regions are mvr's `OverlappingRegions.intersection`, for a sheared view the box around the partner's
+  footprint in its canvas (for neighbours along the sheared axis from the partner's first column to the end of the canvas);
+  every block of that box with a valid pixel is detected, so the points cover the part of the view's own footprint inside the
+  box, which is more than the true overlap. `--medianFilter` is refused when a selected view is sheared (design 8.2 "to define":
+  the median would be taken over padding). Parameter strings and action history are unchanged. mvr logs the skew-limit
+  decision in every `openAndDownsampleDetailed` call, i.e. once per block task here. Measured (`TestSparkShearDetection`: two
+  sheared tiles of beads, shear 3.3 px/plane, canvas 165 px of which 58% data, and an ordinary tile): DoG in one block per view =
+  the points of mvr's `DoG` driver (79 / 80 points, positions within 6e-6 px, the float of the store; response, sigma and
+  intensity identical); DoG in 32x32x8 blocks: 73 / 64 points, all of them points of the driver, the missing ones on the faces
+  between blocks (as for ordinary views: `findPeaks` skips the outermost pixel of a block); scale space in 64x64x8 blocks = the
+  84 points of mvr's `ScaleSpace` driver; 8 of 36 (1 of 9) blocks per view dropped; the pooled noise floor equals mvr's to the
+  last bit; `-dsxy 2` reads level (2,2,1) with its own integer shear and gives the driver's points; a skewed level (4,4,1) is
+  replaced by (2,2,1) halved on the fly.
+- **Prefetch** (`ViewUtil.findOverlappingBlocks`, used by `detect-interestpoints --prefetch` and `fusion --prefetch`). For a sheared
+  view the image of a level is the canvas, a cell image of the wrapping loader (cells 256x256x1) whose cells are copied from the
+  raw level below it (a cell of padding reads nothing). The prefetch now asks for the cells of the RAW image of the level
+  (`ShearViewerSetupImgLoader.getUnderlyingSetupImgLoader().getImage( tp, getUnderlyingLevel( level ) )`, the base container's
+  blocks, which share the base loader's cache with the canvas loader): a raw cell is needed if one of its planes, shifted by
+  `ShearGeometry.Level.planeOffset`, reaches the block (`shearedCellOverlaps`: the box around all planes first, then plane by
+  plane; a cell of k planes is `|n| (k - 1)` wider in the canvas than its data). Nothing is requested for padding. The level: the
+  detection passes `Opened.level` (new parameter `level`; before, the level was guessed from the inverse mipmap transform) and
+  expands by the halo in pixels of that level (`prefetchExpansion`: with halvings `(halo + 1) << halvings`, before it under-fetched
+  when the image was halved on the fly); the fusion (`level < 0`) asks mvr's `DownsampleTools.openDownsampled2`, the method
+  `BlkAffineFusion` opens views with, instead of `ImgAndMipmapTransform`'s own copy of that logic, which looked at the whole level
+  transform (wrong for the sheared level transforms) and in float (for ordinary views it prefetched level 1 where the fusion
+  reads level 0 at a scale of exactly 0.51: 21 of the 480 cases of a before/after dump, the other 459 are identical). `PrefetchPixel.image()` / `position()`
+  are for tests.
+- **`fusion` of sheared views** (second package). mvr's `BlkAffineFusion` does the work per block (valid raw box, `ShearedViews`);
+  here: `-f DEEPEST_INSIDE_WINS` (the enum constant of `FusionType`, documented in the option text), and
+  `SparkFusion.shearedViewsCheck` on the driver before the Spark context exists: `ShearedViews.refusal( type )` (content-based
+  types: printed, nothing computed), `ShearedViews.warnOnce( closestPixelWinsWarning )`, after `ShearedViews.resetWarnings()`: once per
+  run on the driver, and since `warnOnce` is per JVM the blocks of a local run stay silent (on a cluster every executor logs
+  it once in its own log). Intensity coefficients (`--intensityN5Path`) of sheared views are applied by mvr's fusion (over the
+  raw stack, since its commit a28a74952 of 2026-11-17), nothing is said about them here. `-fm THIN_PLATE_SPLINE` with a sheared
+  view setup (also of the dataset a split dataset was made from): `shearedViewsRefuseThinPlateSpline`, before the "not a split
+  dataset" message. Planning sites: the block grid and the pyramid come from the container's bounding box (mvr's maximal
+  bounding box = extents); `OverlappingViews` and `GenerateComputeBlockMasks` use the extent; `OverlappingBlocks` the extent box
+  and then the raw cells; 2D is decided inside mvr (`BlkAffineFusion.is2d`, the number of planes, the same for canvas and raw
+  stack); the split/TPS code (`getViewSetup().getSize()` of underlying views, `checkDfieldSourceCompatibility`) the canvas, never
+  reached for sheared data. Measured (`TestSparkShearFusion`: two sheared tiles, the second brighter by 400, FLOAT32, 16 blocks):
+  AVG, LOWEST_VIEWID_WINS, DEEPEST_INSIDE_WINS, CLOSEST_PIXEL_WINS: 0 of 958,160 pixels differ from `BlkAffineFusion` on the whole
+  bounding box (bitwise), no pixel between 0 and the ground truth's minimum (= no interpolated padding), four different volumes.
+  The AVG run gets coefficients (x 2) and is compared with mvr's fusion with the same coefficients; that it equals the fusion
+  without coefficients exactly when the library has the warning is asserted too.
+- **Other commands** (second package). One helper for "not yet": `ViewUtil.shearedViewsNotSupported( data, views, what, why )`
+  (message or null; to enable a command remove its call): `stitching` (BigStitcher's phase correlation, design 12.2),
+  `match-intensities` and `solve-intensities` (mvr's intensity matching was being adapted, its commit a28a74952 has it for
+  sheared views; this project's own pair loop, design 12.1, is not adapted yet, so the refusal stays until then; the
+  solver's output container is now created after the check), `detect-interestpoints --medianFilter`. Checked and fine without a change: `create-fusion-container`
+  (bounding box and anisotropy from mvr), `match-interestpoints` (pairs and the overlap filter of the points in mvr, by extent),
+  `filter-interestpoints`, `clear-interestpoints` (points only), `filter-views` (keeps the view setups with their shear and the
+  loader; test), `define-dataset` (new datasets are never sheared), `downsample` and `overlay-landmarks` (fused volumes),
+  `embed-interestpoints` (the Spark side has no sizes or pixels; whether cubes at the slanted faces see padding is mvr's
+  `PatchExtractor`). `transform-points` takes points in the pixels of the view as loaded, the canvas, and says so for a sheared view.
+  Found on the way, not changed: `match-intensities` with a selection that has no overlapping pair fails in `sc.parallelize( .., 0 )`
+  and leaves its Spark context open.
+- **Block size for sheared views**: a block of k planes covers `|n| (k - 1)` more of the canvas than the raw stack is wide, so
+  with the default 512,512,128 few blocks are pure padding (worked out for View_A's geometry, 13.5 px/plane, not run: about a
+  quarter of the blocks dropped, of a canvas that is 58% padding); flat blocks (512,512,16) drop about half. The padding inside
+  a kept block costs little: mvr's lazy Gaussians skip cells without a valid pixel.
+- **Test time**: `TestSparkShearDetection` about 30 s (9 Spark runs), `TestSparkShearFusion` about 5 s within the suite (17 s on
+  its own); a Spark command of a test costs 1 to 5 s of context start, the scale space on the 165x64x24 canvas 4 s per view. The
+  suite takes about 3 min 40 s (77 tests; 2 min before the two packages on sheared views).
 - **`fusion --coverageMasks` / `--coverageMaskOffset`** are the former `--masks` / `--maskOffset` (no alias: "masks" is kept for
   per-view input masks) and paint the extent of the views.
 - **`apply-transformation`** refuses a transform that mirrors (`mirrors()`: negative determinant, so `--mirror`, but also such a
@@ -270,7 +354,12 @@ setup attribute (`spimdata.shear.Shear`, read with `Shear.of( setup )`), the lef
 - **The installed mvr snapshot can be older than mvr's working tree** (other work lands there in parallel): on 2026-11-17 the
   jar in `~/.m2` was of commit f17e4424e while the tree already had `LazyFusionTools.viewExtent` / `boxCorners` of the next
   commits. Check an mvr method against the installed jar (`javap -cp ~/.m2/.../multiview-reconstruction-11.0.0-SNAPSHOT.jar`)
-  or `git show <installed commit>:<file>` before using it.
+  or `git show <installed commit>:<file>` before using it. To try this project on a newer mvr WITHOUT installing it (second
+  package: the jar was of dc42e84df, mvr's head went on to a28a74952, which removed a constant used here): `git archive HEAD |
+  tar -x` of mvr into a folder under `target/`, `mvn -o -q -DskipTests test-compile` there, and run the test classes with the
+  JUnit platform launcher (`~/.m2/.../junit-platform-launcher`) on a class path that has that copy's `target/classes` and
+  `target/test-classes` before this project's classes and its dependencies (`mvn dependency:build-classpath`). All 77 tests
+  passed that way on a28a74952 as well.
 
 ## Recent Themes (November 2026): dataset definition and transformations from the command line
 

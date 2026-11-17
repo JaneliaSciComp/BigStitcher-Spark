@@ -32,6 +32,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 import org.janelia.saalfeldlab.n5.DataType;
@@ -97,6 +98,81 @@ public class ShearTestData
 		return new double[] { 7 * setup + 3, -4 * setup, 2.5 * setup };
 	}
 
+	/** the values of the raw pixels of the views of a fixture */
+	public interface PixelValues
+	{
+		int get( int tp, int setup, long x, long y, long z );
+	}
+
+	/** a number in [0, 1) for a lattice cell */
+	static double unit( final long ix, final long iy, final long iz, final int k )
+	{
+		long h = ix * 73856093L ^ iy * 19349663L ^ iz * 83492791L ^ k * 50331653L;
+		h ^= ( h >>> 15 );
+		h *= 0x2545F4914F6CDD1DL;
+		h ^= ( h >>> 29 );
+
+		return ( h >>> 11 ) * 0x1.0p-53;
+	}
+
+	/**
+	 * A ground truth that tiles are cut out of, at a position in "deskewed" coordinates (x, y in pixels, z in planes): a
+	 * background that is nowhere 0 (200 plus a gradient; above 150 for x, y, z &gt; -50) and one Gaussian bead (sigma 2 px
+	 * and 1.3 planes, 300 to 700 high) per cell of 14 x 14 px x 7 planes. Below 1200 for x, y &lt; 400 and z &lt; 100.
+	 */
+	public static double beads( final double x, final double y, final double z )
+	{
+		double v = 200 + 0.3 * x + 0.2 * y + z;
+
+		final long cx = ( long ) Math.floor( x / 14 );
+		final long cy = ( long ) Math.floor( y / 14 );
+		final long cz = ( long ) Math.floor( z / 7 );
+
+		for ( long iz = cz - 1; iz <= cz + 1; ++iz )
+			for ( long iy = cy - 1; iy <= cy + 1; ++iy )
+				for ( long ix = cx - 1; ix <= cx + 1; ++ix )
+				{
+					final double bx = ( ix + 0.25 + 0.5 * unit( ix, iy, iz, 0 ) ) * 14;
+					final double by = ( iy + 0.25 + 0.5 * unit( ix, iy, iz, 1 ) ) * 14;
+					final double bz = ( iz + 0.25 + 0.5 * unit( ix, iy, iz, 2 ) ) * 7;
+					final double a = 300 + 400 * unit( ix, iy, iz, 3 );
+
+					v += a * Math.exp( -( ( x - bx ) * ( x - bx ) + ( y - by ) * ( y - by ) ) / ( 2 * 2.0 * 2.0 ) - ( z - bz ) * ( z - bz ) / ( 2 * 1.3 * 1.3 ) );
+				}
+
+		return v;
+	}
+
+	/**
+	 * The raw stacks of tiles that are cut out of the ground truth {@link #beads}: raw pixel (x, y, z) of a view setup
+	 * holds the ground truth at offset + (x + sx z, y + sy z, z), which is what a stage scan with the shear (sx, sy)
+	 * records (for a view setup without a shear the ground truth at offset + (x, y, z)).
+	 *
+	 * @param offsets where raw pixel (0, 0, 0) of every view setup lies in the ground truth (x, y in pixels, z in planes)
+	 * @param shear view setup id to its shear (sx, sy) in raw pixels per plane; none = not sheared
+	 */
+	public static PixelValues tilesOfBeads( final long[][] offsets, final Map< Integer, double[] > shear )
+	{
+		return ( tp, setup, x, y, z ) -> {
+			final double[] s = shear.get( setup );
+			final double sx = s == null ? 0 : s[ 0 ], sy = s == null ? 0 : s[ 1 ];
+
+			return ( int ) Math.round( beads( offsets[ setup ][ 0 ] + x + sx * z, offsets[ setup ][ 1 ] + y + sy * z, offsets[ setup ][ 2 ] + z ) );
+		};
+	}
+
+	/**
+	 * The translations that put tiles of {@link #tilesOfBeads} where they lie in the ground truth: world coordinates are
+	 * then the coordinates of the ground truth, with z in planes times {@code calZ}.
+	 *
+	 * @param offsets where raw pixel (0, 0, 0) of every view setup lies in the ground truth
+	 * @param calZ the z voxel size relative to the smallest voxel size of the dataset
+	 */
+	public static IntFunction< double[] > translationsOfTiles( final long[][] offsets, final double calZ )
+	{
+		return setup -> new double[] { offsets[ setup ][ 0 ], offsets[ setup ][ 1 ], calZ * offsets[ setup ][ 2 ] };
+	}
+
 	/**
 	 * An unsheared dataset on disk: raw stacks as an N5 in BigDataViewer's layout (one level), an XML next to it. Every
 	 * view has its calibration and a translation.
@@ -107,6 +183,18 @@ public class ShearTestData
 	 * @param timepoints the timepoints
 	 */
 	public static SpimData2 rawDataset( final Path dir, final long[][] sizes, final double[][] voxels, final int[] timepoints ) throws Exception
+	{
+		return rawDataset( dir, sizes, voxels, timepoints, ShearTestData::pixel, ShearTestData::translation );
+	}
+
+	/**
+	 * An unsheared dataset on disk as {@link #rawDataset(Path, long[][], double[][], int[])}, with given pixel values
+	 * and translations.
+	 *
+	 * @param values the values of the raw pixels
+	 * @param translations view setup id to the translation its views have on top of their calibration
+	 */
+	public static SpimData2 rawDataset( final Path dir, final long[][] sizes, final double[][] voxels, final int[] timepoints, final PixelValues values, final IntFunction< double[] > translations ) throws Exception
 	{
 		Files.createDirectories( dir );
 
@@ -127,7 +215,7 @@ public class ShearTestData
 				while ( c.hasNext() )
 				{
 					c.fwd();
-					c.get().set( pixel( tp, setup, c.getLongPosition( 0 ), c.getLongPosition( 1 ), c.getLongPosition( 2 ) ) );
+					c.get().set( values.get( tp, setup, c.getLongPosition( 0 ), c.getLongPosition( 1 ), c.getLongPosition( 2 ) ) );
 				}
 
 				N5Utils.save( img, n5, "setup" + setup + "/timepoint" + tp + "/s0", new int[] { 64, 64, 16 }, new GzipCompression( 1 ) );
@@ -159,7 +247,7 @@ public class ShearTestData
 		for ( final ViewRegistration r : registrations.getViewRegistrations().values() )
 		{
 			final AffineTransform3D m = new AffineTransform3D();
-			m.translate( translation( r.getViewSetupId() ) );
+			m.translate( translations.apply( r.getViewSetupId() ) );
 			r.preconcatenateTransform( new ViewTransformAffine( "Translation", m ) );
 		}
 
@@ -227,9 +315,23 @@ public class ShearTestData
 	 */
 	public static SpimData2 shearedDataset( final Path dir, final long[][] sizes, final double[][] voxels, final int[] timepoints, final Map< Integer, double[] > shear ) throws Exception
 	{
-		final SpimData2 raw = rawDataset( dir.resolve( "raw" ), sizes, voxels, timepoints );
+		return shearedDataset( dir, sizes, voxels, timepoints, shear, null, ShearTestData::pixel, ShearTestData::translation );
+	}
 
-		final ParametersResaveN5Api p = resaveParameters( dir, "sheared", StorageFormat.N5, null, raw );
+	/**
+	 * A sheared dataset on disk as {@link #shearedDataset(Path, long[][], double[][], int[], Map)}, with given levels,
+	 * pixel values and translations.
+	 *
+	 * @param factors the downsampling factors of the levels, null = proposed by the resave
+	 * @param values the values of the raw pixels
+	 * @param translations view setup id to the translation its views have on top of their calibration
+	 */
+	public static SpimData2 shearedDataset( final Path dir, final long[][] sizes, final double[][] voxels, final int[] timepoints, final Map< Integer, double[] > shear,
+			final int[][] factors, final PixelValues values, final IntFunction< double[] > translations ) throws Exception
+	{
+		final SpimData2 raw = rawDataset( dir.resolve( "raw" ), sizes, voxels, timepoints, values, translations );
+
+		final ParametersResaveN5Api p = resaveParameters( dir, "sheared", StorageFormat.N5, factors, raw );
 		p.shear = shear;
 
 		assertNotNull( Resave_N5Api.resaveN5( raw, allViews( raw ), p, true, dir.resolve( "raw" ).resolve( "dataset.xml" ).toUri() ), "the resave of multiview-reconstruction" );

@@ -77,7 +77,9 @@ import util.URITools;
  * less than a third: planning uses that footprint and not the canvas box (the views of a fusion block, the coverage
  * masks of {@code fusion}, the display range of {@code screenshot}), {@code split-images} refuses the dataset,
  * {@code apply-transformation} refuses a mirror in the pixel frame of the sheared view, and {@code clear-registrations}
- * treats the calibration with the leftover shear like any other entry. For the ordinary view nothing changes.
+ * treats the calibration with the leftover shear like any other entry. {@code stitching}, {@code match-intensities}
+ * and {@code solve-intensities} refuse sheared views, {@code filter-views} keeps them sheared. For the ordinary view
+ * nothing changes.
  */
 public class TestShearedViews
 {
@@ -185,6 +187,94 @@ public class TestShearedViews
 		assertTrue( output.toString().contains( "Splitting sheared views is not supported yet: 1 of the 2 view setups of this dataset are sheared (stage-scanned), e.g. view setup 0." ), output.toString() );
 		assertFalse( Files.exists( out ) );
 		assertArrayEquals( before, Files.readAllBytes( xml ) );
+	}
+
+	/**
+	 * The commands that cannot process sheared views yet refuse them before anything is computed or written, with one
+	 * message ({@code ViewUtil.shearedViewsNotSupported}): {@code stitching} (the phase correlation of BigStitcher),
+	 * {@code match-intensities} and {@code solve-intensities}. With only the ordinary view selected a command is not
+	 * refused.
+	 */
+	@Test
+	public void stitchingAndIntensityCommandsRefuseShearedViews() throws Exception
+	{
+		final byte[] before = Files.readAllBytes( xml );
+		final String selected = " is not supported for sheared (stage-scanned) views yet: 1 of the 2 selected views are sheared (e.g. tpId=0 setupId=0).";
+
+		StringBuilder output = new StringBuilder();
+		assertNotEquals( 0, run( new SparkPairwiseStitching(), output, "-x", xml.toString(), "--localSparkBindAddress" ) );
+		assertTrue( output.toString().contains( "Pairwise stitching (stitching)" + selected ), output.toString() );
+		assertTrue( output.toString().contains( "Please align sheared tiles with interest points" ), output.toString() );
+		assertArrayEquals( before, Files.readAllBytes( xml ) );
+
+		final Path matches = tempDir.resolve( "matches" );
+
+		output = new StringBuilder();
+		assertNotEquals( 0, run( new SparkIntensityMatching(), output, "-x", xml.toString(), "-o", matches.toUri().toString(), "--localSparkBindAddress" ) );
+		assertTrue( output.toString().contains( "Intensity matching (match-intensities)" + selected ), output.toString() );
+		assertFalse( Files.exists( matches ) );
+
+		final Path coefficients = tempDir.resolve( "coefficients.n5" );
+
+		output = new StringBuilder();
+		assertNotEquals( 0, run( new IntensitySolver(), output, "-x", xml.toString(), "--matchesPath", matches.toUri().toString(), "-o", coefficients.toString() ) );
+		assertTrue( output.toString().contains( "Solving intensity coefficients (solve-intensities)" + selected ), output.toString() );
+		assertFalse( Files.exists( coefficients ) );
+
+		// the ordinary view alone is not refused (one view: there is no pair to stitch)
+		output = new StringBuilder();
+		assertEquals( 0, run( new SparkPairwiseStitching(), output, "-x", xml.toString(), "-vi", "0,1", "--localSparkBindAddress" ), output.toString() );
+		assertFalse( output.toString().contains( "is not supported for sheared" ), output.toString() );
+		assertTrue( output.toString().contains( "no pairs to compare, stopping." ), output.toString() );
+
+		assertArrayEquals( before, Files.readAllBytes( xml ) );
+	}
+
+	/**
+	 * {@code filter-views} keeps a sheared view sheared: the shear of its view setup, the canvas as its size, the
+	 * loader for sheared views and the calibration with the leftover; {@code transform-points} takes points of a
+	 * sheared view in the pixels of its canvas and says so.
+	 */
+	@Test
+	public void filterViewsAndTransformPoints() throws Exception
+	{
+		final Path filtered = tempDir.resolve( "filtered.xml" );
+
+		StringBuilder output = new StringBuilder();
+		assertEquals( 0, run( new Filter_Views(), output, "-x", xml.toString(), "-xo", filtered.toString(), "--views", "0" ), output.toString() );
+
+		final SpimData2 kept = new XmlIoSpimData2().load( filtered.toUri() );
+
+		assertEquals( 1, kept.getSequenceDescription().getViewSetups().size() );
+		assertNotNull( Shear.of( kept.getSequenceDescription().getViewSetups().get( 0 ) ) );
+		assertEquals( SHEAR_X, Shear.of( kept.getSequenceDescription().getViewSetups().get( 0 ) ).getShearX(), 0.0 );
+		assertArrayEquals( new long[] { CANVAS_WIDTH, 40, 10 }, kept.getSequenceDescription().getViewSetups().get( 0 ).getSize().dimensionsAsLongArray() );
+		assertArrayEquals( model( data, SHEARED ).getRowPackedCopy(), model( kept, SHEARED ).getRowPackedCopy(), 0.0 );
+
+		// the image is the canvas: raw pixel (5, 7, 3) lies at x = 5 + 12 * 3
+		final RandomAccessibleInterval< ? > image = kept.getSequenceDescription().getImgLoader().getSetupImgLoader( 0 ).getImage( 0 );
+
+		assertArrayEquals( new long[] { CANVAS_WIDTH, 40, 10 }, image.dimensionsAsLongArray() );
+		assertEquals( ShearTestData.pixel( 0, 0, 5, 7, 3 ), ( ( net.imglib2.type.numeric.RealType< ? > ) image.getAt( 5 + 12 * 3, 7, 3 ) ).getRealDouble(), 0.0 );
+		assertEquals( 0, ( ( net.imglib2.type.numeric.RealType< ? > ) image.getAt( 5, 7, 3 ) ).getRealDouble(), 0.0 );
+
+		// transform-points: the canvas pixel of raw pixel (5, 7, 3) is mapped to where that raw pixel lies in the world
+		output = new StringBuilder();
+		assertEquals( 0, run( new TransformPoints(), output, "-x", xml.toString(), "-vi", "0,0", "-p", ( 5 + 12 * 3 ) + ",7,3" ), output.toString() );
+
+		final double[] w = worldOfShearedRawPixel( 5, 7, 3 );
+
+		assertTrue( output.toString().contains( "Note: tpId=0 setupId=0 is a sheared (stage-scanned) view. The points are taken as pixel coordinates of the view as it is loaded (its canvas" ), output.toString() );
+
+		final String[] line = output.toString().trim().split( "\\R" );
+		final String[] xyz = line[ line.length - 1 ].split( "," );
+
+		for ( int d = 0; d < 3; ++d )
+			assertEquals( w[ d ], Double.parseDouble( xyz[ d ] ), 1e-9 );
+
+		output = new StringBuilder();
+		assertEquals( 0, run( new TransformPoints(), output, "-x", xml.toString(), "-vi", "0,1", "-p", "5,7,3" ), output.toString() );
+		assertFalse( output.toString().contains( "Note:" ), output.toString() );
 	}
 
 	/**

@@ -23,6 +23,7 @@ package net.preibisch.bigstitcher.spark.util;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.Callable;
 
@@ -46,11 +47,16 @@ import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.transform.integer.BoundingBox;
 import net.imglib2.transform.integer.MixedTransform;
 import net.imglib2.util.Intervals;
-import net.imglib2.util.LinAlgHelpers;
-import net.imglib2.util.Util;
+import net.imglib2.util.Pair;
 import net.imglib2.view.IntervalView;
 import net.imglib2.view.MixedTransformView;
 import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
+import net.preibisch.mvrecon.fiji.spimdata.imgloaders.shear.ShearViewerImgLoader;
+import net.preibisch.mvrecon.fiji.spimdata.imgloaders.shear.ShearViewerSetupImgLoader;
+import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
+import net.preibisch.mvrecon.fiji.spimdata.shear.ShearGeometry;
+import net.preibisch.mvrecon.process.downsampling.DownsampleTools;
+import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.grouping.Group;
 import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.overlap.ParallelepipedOverlap;
 import util.Grid;
 
@@ -177,6 +183,47 @@ public class ViewUtil
 			throw new IllegalArgumentException( "the view setup of " + viewIdToString( viewId ) + " has no image size in " + data );
 
 		return extent;
+	}
+
+	/**
+	 * The sheared (stage-scanned) views among the given ones: those whose view setup has a {@link Shear}. The image
+	 * of such a view is its canvas, only the footprint of its raw stack in it is data.
+	 *
+	 * @param data the dataset
+	 * @param viewIds the views to look at
+	 * @return the sheared views, in the order given
+	 */
+	public static List< ViewId > shearedViews( final SpimData data, final Collection< ? extends ViewId > viewIds )
+	{
+		final List< ViewId > sheared = new ArrayList<>();
+
+		for ( final ViewId viewId : viewIds )
+			if ( Shear.isSheared( data.getSequenceDescription().getViewSetups().get( viewId.getViewSetupId() ) ) )
+				sheared.add( viewId );
+
+		return sheared;
+	}
+
+	/**
+	 * The one place where commands that cannot process sheared (stage-scanned) views say so: such a command calls this
+	 * with the views it would process before it computes anything and stops with the message if there is one. To let
+	 * a command process sheared views, remove its call.
+	 *
+	 * @param data the dataset
+	 * @param viewIds the views the command would process
+	 * @param what what is not supported, as the beginning of a sentence, e.g. {@code "Pairwise stitching (stitching)"}
+	 * @param why why not, or what to do instead, as one or more sentences (may be {@code null})
+	 * @return {@code null} if none of the views is sheared, otherwise the message
+	 */
+	public static String shearedViewsNotSupported( final SpimData data, final Collection< ? extends ViewId > viewIds, final String what, final String why )
+	{
+		final List< ViewId > sheared = shearedViews( data, viewIds );
+
+		if ( sheared.isEmpty() )
+			return null;
+
+		return what + " is not supported for sheared (stage-scanned) views yet: " + sheared.size() + " of the " + viewIds.size() + " selected views are sheared (e.g. " +
+				Group.pvid( sheared.get( 0 ) ) + ")." + ( why == null ? "" : " " + why ) + " Nothing was computed or written.";
 	}
 
 	/**
@@ -325,6 +372,49 @@ public class ViewUtil
 			final AffineTransform3D model,
 			final int expand )
 	{
+		return findOverlappingBlocks( data, viewId, fusedBlock, model, expand, -1 );
+	}
+
+	/**
+	 * Find cells of the given {@code ViewId} required to produce the given
+	 * {@code fusedBlock} interval in world coordinates, in the image of one
+	 * pyramid level: the given one, or the one the fusion opens for {@code model}
+	 * ({@code level < 0}; the level is chosen by multiview-reconstruction's
+	 * {@code DownsampleTools.openDownsampled2}, which the fusion itself calls,
+	 * so the cells are those of the image that is read).
+	 * <p>
+	 * The image of a sheared (stage-scanned) view is its canvas, which the image
+	 * loader assembles from the raw stack below it (every plane shifted by a whole
+	 * number of pixels) and pads with zeros. For such a view the cells are those of
+	 * the raw image of the level, which are what is read from the container: a cell
+	 * is required if one of its planes, where the loader places it in the canvas,
+	 * reaches {@code fusedBlock}. The padding has no cells.
+	 *
+	 * @param data
+	 * 		has all images and transformations
+	 * @param viewId
+	 * 		which view to check
+	 * @param fusedBlock
+	 * 		the interval that will be processed (in world coordinates)
+	 * @param model
+	 * 		the transformation model applied to the View during fusion (from the
+	 * 		full-resolution pixels of the view to world coordinates)
+	 * @param expand
+	 * 		how much to expand each block (to avoid rounding errors?)
+	 * @param level
+	 * 		the pyramid level whose cells are required (0 for an image loader
+	 * 		without levels), or a negative number for the level the fusion opens
+	 *
+	 * @return a list of {@code PrefetchPixel} callables that will each prefetch one cell.
+	 */
+	public static List< PrefetchPixel< ? > > findOverlappingBlocks(
+			final SpimData data,
+			final ViewId viewId,
+			final Interval fusedBlock,
+			final AffineTransform3D model,
+			final int expand,
+			final int level )
+	{
 		final List< PrefetchPixel< ? > > prefetch = new ArrayList<>();
 
 		final ImgLoader imgLoader = data.getSequenceDescription().getImgLoader();
@@ -338,13 +428,21 @@ public class ViewUtil
 		//final ViewRegistrations registrations = data.getViewRegistrations();
 		//final AffineTransform3D model = registrations.getViewRegistration( viewId ).getModel();
 
-		final ImgAndMipmapTransform< ? > best = ImgAndMipmapTransform.forBestResolution( setupImgLoader, viewId.getTimePointId(), model );
-		final RandomAccessibleInterval< ? > img = best.img;
+		final ImgAndMipmapTransform< ? > best = level < 0 ?
+				ImgAndMipmapTransform.forBestResolution( imgLoader, setupImgLoader, viewId, model ) :
+				ImgAndMipmapTransform.forLevel( setupImgLoader, viewId.getTimePointId(), level );
 		final AffineTransform3D imgToWorld = model.copy();
 
 		imgToWorld.concatenate( best.mipmapTransform );
 
-		RandomAccessible< ? > rai = best.img;
+		// a sheared view: the image of the level is the canvas, the cells that are read are those of the raw image below it
+		final ShearGeometry.Level shear = shearOfLevel( imgLoader, viewId, best.level );
+		final RandomAccessibleInterval< ? > img = shear == null ? best.img :
+				( ( ShearViewerImgLoader ) imgLoader ).getSetupImgLoader( viewId.getViewSetupId() ).getUnderlyingSetupImgLoader().getImage(
+						viewId.getTimePointId(),
+						( ( ShearViewerImgLoader ) imgLoader ).getSetupImgLoader( viewId.getViewSetupId() ).getUnderlyingLevel( best.level ) );
+
+		RandomAccessible< ? > rai = img;
 
 		// strip one level of IntervalView, if present
 		if ( rai instanceof IntervalView )
@@ -390,6 +488,20 @@ public class ViewUtil
 				{
 					cellMin[ d ] = offset[ d ];
 					cellMax[ d ] = cellMin[ d ] + size[ d ] - 1;
+				}
+
+				if ( shear != null )
+				{
+					// the cell in the raw image of the level, not expanded
+					if ( transformToSource == null )
+						expand( cellBBox, 0, projectedCellBBox );
+					else
+						transform( transformToSource, projectedCellBBox, cellBBox );
+
+					if ( shearedCellOverlaps( projectedCellBBox, img, shear, expand, imgToWorld, fusedBlock ) )
+						prefetch.add( new PrefetchPixel<>( rai, cellMin.clone() ) );
+
+					continue;
 				}
 
 				if ( transformToSource == null )
@@ -459,6 +571,20 @@ public class ViewUtil
 				gridIter.fwd();
 				gridIter.localize( gridPos );
 				grid.getCellInterval( gridPos, cellMin, cellMax );
+
+				if ( shear != null )
+				{
+					// the cell in the raw image of the level, not expanded
+					if ( transformToSource == null )
+						expand( cellBBox, 0, projectedCellBBox );
+					else
+						transform( transformToSource, projectedCellBBox, cellBBox );
+
+					if ( shearedCellOverlaps( projectedCellBBox, img, shear, expand, imgToWorld, fusedBlock ) )
+						prefetch.add( new PrefetchPixel<>( rai, cellMin.clone() ) );
+
+					continue;
+				}
 	
 				if ( transformToSource == null )
 				{
@@ -479,6 +605,105 @@ public class ViewUtil
 		}
 //		prefetch.forEach( System.out::println );
 		return prefetch;
+	}
+
+	/**
+	 * The geometry of a pyramid level of a sheared (stage-scanned) view whose image is not its raw stack: the image
+	 * loader for sheared views ({@link ShearViewerImgLoader}) serves the canvas of that level and reads the raw image
+	 * below it.
+	 *
+	 * @param imgLoader the image loader of the dataset
+	 * @param viewId the view
+	 * @param level the pyramid level, as the image loader of the dataset counts its levels
+	 * @return the geometry of the level, or {@code null} if the image of the level is read as it is stored (a view that
+	 *         is not sheared, or a level whose planes are not shifted)
+	 */
+	public static ShearGeometry.Level shearOfLevel( final ImgLoader imgLoader, final ViewId viewId, final int level )
+	{
+		if ( !( imgLoader instanceof ShearViewerImgLoader ) )
+			return null;
+
+		final ShearViewerSetupImgLoader< ?, ? > setupImgLoader = ( ( ShearViewerImgLoader ) imgLoader ).getSetupImgLoader( viewId.getViewSetupId() );
+
+		if ( !setupImgLoader.isSheared() )
+			return null;
+
+		final ShearGeometry.Level geometry = setupImgLoader.getLevelGeometry( level );
+
+		return geometry.isIdentity() ? null : geometry;
+	}
+
+	/**
+	 * Whether a cell of the raw image of a pyramid level of a sheared view is read for an interval in world
+	 * coordinates. Plane z of the raw image lies in the image of the view (the canvas of the level) shifted by
+	 * {@link ShearGeometry.Level#planeOffset(int, long)}, so the box around a cell of several planes in the canvas is
+	 * wider than its data by the integer shear times the number of its planes: that box is the quick test, the planes
+	 * of the cell one by one decide.
+	 *
+	 * @param cell the cell in the pixel coordinates of the raw image of the level (not expanded)
+	 * @param rawImage the raw image of the level (its first pixel is raw pixel 0)
+	 * @param shear the geometry of the level
+	 * @param expand how much to expand the cell in the canvas
+	 * @param canvasToWorld from the pixels of the canvas of the level to world coordinates
+	 * @param fusedBlock the interval in world coordinates
+	 * @return whether a plane of the cell, where it lies in the canvas, reaches the interval
+	 */
+	private static boolean shearedCellOverlaps(
+			final BoundingBox cell,
+			final Interval rawImage,
+			final ShearGeometry.Level shear,
+			final long expand,
+			final AffineTransform3D canvasToWorld,
+			final Interval fusedBlock )
+	{
+		final long[] min = new long[ 3 ];
+		final long[] max = new long[ 3 ];
+
+		for ( int d = 0; d < 3; ++d )
+		{
+			min[ d ] = cell.corner1[ d ] - rawImage.min( d );
+			max[ d ] = cell.corner2[ d ] - rawImage.min( d );
+		}
+
+		final long[] boxMin = new long[ 3 ];
+		final long[] boxMax = new long[ 3 ];
+		final Interval box = FinalInterval.wrap( boxMin, boxMax );
+
+		// the box around all planes of the cell in the canvas (the shift of a plane is linear in z)
+		for ( int d = 0; d < 2; ++d )
+		{
+			final long o0 = shear.planeOffset( d, min[ 2 ] );
+			final long o1 = shear.planeOffset( d, max[ 2 ] );
+
+			boxMin[ d ] = min[ d ] + Math.min( o0, o1 ) - expand;
+			boxMax[ d ] = max[ d ] + Math.max( o0, o1 ) + expand;
+		}
+
+		boxMin[ 2 ] = min[ 2 ] - expand;
+		boxMax[ 2 ] = max[ 2 ] + expand;
+
+		if ( !overlaps( Intervals.smallestContainingInterval( canvasToWorld.estimateBounds( box ) ), fusedBlock ) )
+			return false;
+
+		// plane by plane
+		for ( long z = min[ 2 ]; z <= max[ 2 ]; ++z )
+		{
+			for ( int d = 0; d < 2; ++d )
+			{
+				final long o = shear.planeOffset( d, z );
+
+				boxMin[ d ] = min[ d ] + o - expand;
+				boxMax[ d ] = max[ d ] + o + expand;
+			}
+
+			boxMin[ 2 ] = z - expand;
+			boxMax[ 2 ] = z + expand;
+
+			if ( overlaps( Intervals.smallestContainingInterval( canvasToWorld.estimateBounds( box ) ), fusedBlock ) )
+				return true;
+		}
+
+		return false;
 	}
 
 	/**
@@ -507,6 +732,18 @@ public class ViewUtil
 			return img.getAt( pos );
 		}
 
+		/** @return the image the pixel is read from */
+		public RandomAccessible< T > image()
+		{
+			return img;
+		}
+
+		/** @return the position of the pixel that is read: the first pixel of a cell of {@link #image()} (a copy) */
+		public long[] position()
+		{
+			return pos.clone();
+		}
+
 		@Override
 		public String toString()
 		{
@@ -523,101 +760,73 @@ public class ViewUtil
 
 		final AffineTransform3D mipmapTransform;
 
-		private ImgAndMipmapTransform( final RandomAccessibleInterval< T > img, final AffineTransform3D mipmapTransform )
+		/** the pyramid level of the image, as the image loader counts its levels (0 without levels) */
+		final int level;
+
+		private ImgAndMipmapTransform( final RandomAccessibleInterval< T > img, final AffineTransform3D mipmapTransform, final int level )
 		{
 			this.img = img;
 			this.mipmapTransform = mipmapTransform;
+			this.level = level;
 		}
 
 		/**
-		 * Finds the  best resolution level using the same logic as {@code FusionTools.fuseVirtual()}
-		 *
-		 * TODO: Ideally, we would re-use the same code here. Refactor
-		 *       multiview-reconstruction to make that possible.
+		 * The image of the resolution level the fusion opens for a view: chosen and opened by multiview-reconstruction's
+		 * {@code DownsampleTools.openDownsampled2}, which the block-based fusion calls itself (through
+		 * {@code openDownsampled}). Until 2026-11-17 this class chose the level with a copy of that logic, which
+		 * looked at the whole level transform instead of the downsampling factors and could therefore disagree with
+		 * the fusion for levels whose transform is not a scaling (the levels of sheared views).
 		 */
-		static < T > ImgAndMipmapTransform< T > forBestResolution( BasicSetupImgLoader< T > setupImgLoader, int timepointId, final AffineTransform3D sourceToWorld )
+		@SuppressWarnings( { "unchecked", "rawtypes" } )
+		static < T > ImgAndMipmapTransform< T > forBestResolution( final ImgLoader imgLoader, final BasicSetupImgLoader< T > setupImgLoader, final ViewId viewId, final AffineTransform3D sourceToWorld )
+		{
+			final Pair< RandomAccessibleInterval, AffineTransform3D > opened = DownsampleTools.openDownsampled2( imgLoader, viewId, sourceToWorld, null );
+
+			// if the image loader does not support multi-resolution, the full resolution image
+			// was opened and the mipmap transform is the identity
+			if ( opened.getB() == null )
+				return new ImgAndMipmapTransform<>( opened.getA(), new AffineTransform3D(), 0 );
+
+			// which level that is: the one whose mipmap transform was returned
+			int level = 0;
+
+			if ( setupImgLoader instanceof BasicMultiResolutionSetupImgLoader )
+			{
+				final AffineTransform3D[] mipmapTransforms = ( ( BasicMultiResolutionSetupImgLoader< T > ) setupImgLoader ).getMipmapTransforms();
+
+				for ( int l = 0; l < mipmapTransforms.length; ++l )
+					if ( mipmapTransforms[ l ] == opened.getB() || Arrays.equals( mipmapTransforms[ l ].getRowPackedCopy(), opened.getB().getRowPackedCopy() ) )
+					{
+						level = l;
+						break;
+					}
+			}
+
+			return new ImgAndMipmapTransform<>( opened.getA(), opened.getB(), level );
+		}
+
+		/**
+		 * The image of a given resolution level and its mipmap transform (level 0: the full resolution image and an
+		 * identity mipmap transform if the setupImgLoader does not support multi-resolution).
+		 */
+		static < T > ImgAndMipmapTransform< T > forLevel( final BasicSetupImgLoader< T > setupImgLoader, final int timepointId, final int level )
 		{
 			if ( setupImgLoader instanceof BasicMultiResolutionSetupImgLoader )
 			{
 				final BasicMultiResolutionSetupImgLoader< T > mrSetupImgLoader = ( BasicMultiResolutionSetupImgLoader< T > ) setupImgLoader;
-				final double[][] mipmapResolutions = mrSetupImgLoader.getMipmapResolutions();
-				final AffineTransform3D[] mipmapTransforms = mrSetupImgLoader.getMipmapTransforms();
-
-				// Find the  best resolution level, using the same logic as
-				// FusionTools.fuseVirtual()
-				//
-
-				float acceptedError = 0.02f;
-
-				// assuming that this is the best one
-				int bestLevel = 0;
-				double bestScaling = 0;
-
-				float[] sizeMaxResolution = null;
-
-				// find the best level
-
-				for ( int level = 0; level < mipmapTransforms.length; ++level )
-				{
-					final double[] factors = mipmapResolutions[ level ];
-					AffineTransform3D levelToWorld = sourceToWorld.copy();
-					levelToWorld.concatenate( mipmapTransforms[ level ] );
-					final float[] size = getStepSize( levelToWorld );
-					if ( level == 0 )
-					{
-						sizeMaxResolution = size;
-						bestScaling = factors[ 0 ] * factors[ 1 ] * factors[ 2 ];
-					}
-					else
-					{
-						boolean isValid = true;
-						for ( int d = 0; d < 3; ++d )
-						{
-							if ( !( size[ d ] < 1.0 + acceptedError || Util.isApproxEqual( size[ d ], sizeMaxResolution[ d ], acceptedError ) ) )
-							{
-								isValid = false;
-								break;
-							}
-						}
-						if ( isValid )
-						{
-							final double totalScale = factors[ 0 ] * factors[ 1 ] * factors[ 2 ];
-							if ( totalScale > bestScaling )
-							{
-								bestScaling = totalScale;
-								bestLevel = level;
-							}
-						}
-					}
-				}
 
 				return new ImgAndMipmapTransform<>(
-						mrSetupImgLoader.getImage( timepointId, bestLevel ),
-						mipmapTransforms[ bestLevel ] );
+						mrSetupImgLoader.getImage( timepointId, level ),
+						mrSetupImgLoader.getMipmapTransforms()[ level ],
+						level );
 			}
 			else
 			{
-				// if setupImgLoader does not support not multi-resolution, use
-				// the full resolution image and an identity mipmap transform
 				return new ImgAndMipmapTransform<>(
 						setupImgLoader.getImage( timepointId ),
-						new AffineTransform3D() );
+						new AffineTransform3D(),
+						0 );
 			}
-		}
-
-		// TODO: return double[] instead of float[]. We use float[], because
-		//       multiview-reconstruction does, and we need to be compatible.
-		private static float[] getStepSize( final AffineTransform3D model )
-		{
-			final float[] size = new float[ 3 ];
-			final double[] tmp = new double[ 3 ];
-			for ( int d = 0; d < 3; ++d )
-			{
-				for ( int i = 0; i < 3; ++i )
-					tmp[ i ] = model.get( i, d );
-				size[ d ] = ( float ) LinAlgHelpers.length( tmp );
-			}
-			return size;
 		}
 	}
 

@@ -32,15 +32,23 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import mpicbg.spim.data.registration.ViewRegistration;
 import mpicbg.spim.data.registration.ViewTransformAffine;
+import mpicbg.spim.data.sequence.ViewDescription;
 import mpicbg.spim.data.sequence.ViewId;
+import net.imglib2.FinalInterval;
+import net.imglib2.RandomAccessible;
+import net.imglib2.RandomAccessibleInterval;
 import net.imglib2.realtransform.AffineTransform3D;
+import net.imglib2.util.Pair;
+import net.imglib2.view.Views;
 import net.preibisch.mvrecon.SimulateUtil;
+import net.preibisch.mvrecon.Threads;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.XmlIoSpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPointLists;
@@ -48,11 +56,14 @@ import net.preibisch.mvrecon.fiji.spimdata.interestpoints.CorrespondingInterestP
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPoint;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointsZarrStore;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointsZarrStore.Key;
+import net.preibisch.mvrecon.process.downsampling.DownsampleTools;
 import net.preibisch.mvrecon.process.interestpointdetection.methods.dog.DoG;
+import net.preibisch.mvrecon.process.interestpointdetection.methods.dog.DoGImgLib2;
 import net.preibisch.mvrecon.process.interestpointdetection.methods.dog.DoGParameters;
 import net.preibisch.mvrecon.tests.TestInterestPointDetection;
 import net.preibisch.mvrecon.tests.TestRegistration;
 import picocli.CommandLine;
+import util.Grid;
 
 /**
  * Tests Spark-based interest point detection using the same simulated dataset
@@ -353,6 +364,93 @@ public class TestSparkInterestPointDetection
 				assertEquals( previous, points.size(), "the same partners with --onlyCompareOverlapTiles (three angles = three volumes)" );
 			previous = points.size();
 		}
+	}
+
+	/**
+	 * Ordinary views are detected exactly as they were before the valid region of a view (sheared views, masks) came:
+	 * every block is one Difference-of-Gaussian without a mask on the view as multiview-reconstruction opens it
+	 * (DownsampleTools.openAndDownsample, virtual), the blocks are appended in the order of the grid. Written out here
+	 * with multiview-reconstruction's methods, and compared bit by bit (the store keeps positions as float).
+	 */
+	@Test
+	@SuppressWarnings( { "rawtypes", "unchecked" } )
+	public void testOrdinaryViewsAreDetectedWithoutMask() throws Exception
+	{
+		System.setProperty( "spark.master", "local[*]" );
+
+		final SpimData2 spimData = SimulateUtil.setUp();
+		final File xmlFile = tempDir.resolve( "dataset-ordinary.xml" ).toFile();
+		new XmlIoSpimData2().save( spimData, xmlFile.toURI() );
+
+		final String[] args = detectArgs( xmlFile, STANDARD_THRESHOLD );
+		final String[] argsBlocks = Arrays.copyOf( args, args.length + 2 );
+		argsBlocks[ args.length ] = "--blockSize";
+		argsBlocks[ args.length + 1 ] = "32,32,32";
+
+		assertEquals( 0, new CommandLine( new SparkInterestPointDetection() ).execute( argsBlocks ) );
+
+		final SpimData2 result = new XmlIoSpimData2().load( xmlFile.toURI() );
+		final ExecutorService service = Threads.createFixedExecutorService( 1 );
+		int numPoints = 0;
+
+		for ( final ViewDescription vd : result.getSequenceDescription().getViewDescriptions().values() )
+		{
+			final Pair< RandomAccessibleInterval, AffineTransform3D > input = DownsampleTools.openAndDownsample(
+					result.getSequenceDescription().getImgLoader(), vd, new long[] { STANDARD_DOWNSAMPLE_XY, STANDARD_DOWNSAMPLE_XY, STANDARD_DOWNSAMPLE_Z }, true );
+
+			final List< InterestPoint > expected = new ArrayList<>();
+
+			for ( final long[][] block : Grid.create( input.getA().dimensionsAsLongArray(), new int[] { 32, 32, 32 } ) )
+			{
+				final long[] max = new long[ 3 ];
+				Arrays.setAll( max, d -> block[ 0 ][ d ] + block[ 1 ][ d ] - 1 );
+
+				final List< InterestPoint > ips = DoGImgLib2.computeDoG(
+						(RandomAccessible)Views.extendMirrorSingle( input.getA() ),
+						null, // no mask
+						new FinalInterval( block[ 0 ], max ),
+						STANDARD_SIGMA,
+						DownsampleTools.anisotropyDoG( vd, input.getB(), Double.NaN ),
+						STANDARD_THRESHOLD,
+						1,
+						false,
+						true,
+						GLOBAL_MIN_INTENSITY,
+						GLOBAL_MAX_INTENSITY,
+						new int[] { 32, 32, 16 },
+						service,
+						null,
+						null,
+						false,
+						0 );
+
+				if ( !ips.isEmpty() )
+					DownsampleTools.correctForDownsampling( ips, input.getB(), vd.getViewSetup().getVoxelSize() );
+
+				expected.addAll( ips );
+			}
+
+			final List< InterestPoint > points = new ArrayList<>( result.getViewInterestPoints().getViewInterestPointLists( vd ).getInterestPointList( STANDARD_LABEL ).getInterestPointsCopy().values() );
+			points.sort( ( a, b ) -> Integer.compare( a.getId(), b.getId() ) );
+
+			assertEquals( expected.size(), points.size(), "view setup " + vd.getViewSetupId() );
+
+			for ( int i = 0; i < points.size(); ++i )
+			{
+				for ( int d = 0; d < 3; ++d )
+					assertEquals( (float)expected.get( i ).getL()[ d ], (float)points.get( i ).getL()[ d ], 0f, "view setup " + vd.getViewSetupId() + ", point " + i );
+
+				assertEquals( expected.get( i ).getResponse(), points.get( i ).getResponse(), 0f );
+				assertEquals( expected.get( i ).getSigma(), points.get( i ).getSigma(), 0f );
+				assertEquals( expected.get( i ).getIntensity(), points.get( i ).getIntensity(), 0f );
+			}
+
+			numPoints += points.size();
+		}
+
+		service.shutdown();
+
+		assertTrue( numPoints > 200, "points: " + numPoints );
 	}
 
 	/** shifts a view in world coordinates (= full-resolution pixels of the simulated dataset) */

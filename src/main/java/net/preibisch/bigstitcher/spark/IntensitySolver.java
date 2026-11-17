@@ -31,6 +31,8 @@ import util.URITools;
  * dataset per view at {@code <group>/setup<s>/timepoint<t>/<dataset>}. The storage format is guessed
  * from the extension of the output path unless given with {@code -s}; a mismatch between the coefficient
  * grid size stored with the matches and {@code --numCoefficients} is reported on stderr but is not fatal.
+ * Sheared (stage-scanned) views are refused for now ({@link ViewUtil#shearedViewsNotSupported}), as
+ * {@link SparkIntensityMatching} refuses them: the fusion does not apply coefficients to such views yet.
  */
 public class IntensitySolver extends AbstractSelectableViews {
 
@@ -84,9 +86,6 @@ public class IntensitySolver extends AbstractSelectableViews {
 			System.out.println( "Format " + storageType + " will be used to open " + outPathURI );
 		}
 
-		final N5Writer n5Writer = N5Util.createN5Writer( outPathURI, storageType );
-
-
 		final SpimData2 spimData = this.loadSpimData2();
 		if ( spimData == null )
 			throw new IllegalArgumentException( "Couldn't load SpimData XMl project." );
@@ -94,6 +93,16 @@ public class IntensitySolver extends AbstractSelectableViews {
 		final List< ViewId > views = loadViewIds( spimData );
 		if ( views == null || views.isEmpty() )
 			throw new IllegalArgumentException( "No ViewIds found." );
+
+		// sheared (stage-scanned) views: not yet, see match-intensities (remove this refusal together with the one there);
+		// checked before the output container is created
+		final String refused = ViewUtil.shearedViewsNotSupported( spimData, views, "Solving intensity coefficients (solve-intensities)",
+				"Intensity matches of sheared views cannot be computed yet (match-intensities), and the fusion does not apply coefficients to them. Please select only views that are not sheared." );
+
+		if ( refused != null )
+			throw new IllegalArgumentException( refused );
+
+		final N5Writer n5Writer = N5Util.createN5Writer( outPathURI, storageType );
 
 		final int[] coefficientsSize = Import.csvStringToIntArray( numCoefficientsString );
 		final URI matchesURI = URITools.toURI( matchesPathURIString );
