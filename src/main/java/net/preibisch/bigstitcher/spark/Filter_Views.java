@@ -49,6 +49,7 @@ import net.preibisch.mvrecon.fiji.spimdata.intensityadjust.IntensityAdjustments;
 import net.preibisch.mvrecon.process.fusion.intensity.Coefficients;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPointLists;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPoints;
+import net.preibisch.mvrecon.fiji.spimdata.masks.ViewMasks;
 import net.preibisch.mvrecon.fiji.spimdata.pointspreadfunctions.PointSpreadFunction;
 import net.preibisch.mvrecon.fiji.spimdata.pointspreadfunctions.PointSpreadFunctions;
 import net.preibisch.mvrecon.fiji.spimdata.stitchingresults.PairwiseStitchingResult;
@@ -67,6 +68,11 @@ import util.URITools;
  * and write it out. Image data and interest-point N5 datasets are not touched (run
  * {@code clear-interestpoints --clearMode FIX_INTERESTPOINTS} afterwards if you want to drop the
  * orphan IP entries / dirs that the filtered XML no longer references).
+ *
+ * The masks of the views that are kept are carried along (the dataset's {@code ViewMasks}: box sets, and the
+ * assignments of stored masks). The data of the stored masks is not touched; when the XML is written into another
+ * directory ({@code --xmlout}), saving it copies the stored masks the kept views use into a {@code masks.zarr}
+ * next to the new XML ({@code MaskTools.save}), so that the new XML finds them.
  */
 public class Filter_Views extends AbstractBasic
 {
@@ -215,7 +221,8 @@ public class Filter_Views extends AbstractBasic
 
 	/**
 	 * Construct a new SpimData2 from the kept components. Reuses the source dataset's ImgLoader and
-	 * basePathURI so relative paths to image data continue to resolve.
+	 * basePathURI so relative paths to image data continue to resolve. The masks of the kept views are
+	 * carried along, as multiview-reconstruction's {@code SpimData2Tools.reduceSpimData2} carries them.
 	 */
 	private static SpimData2 buildFiltered(
 			final SpimData2 src,
@@ -299,7 +306,7 @@ public class Filter_Views extends AbstractBasic
 				newTimepoints, newSetups, null, new MissingViews( newMissing ) );
 		newSeq.setImgLoader( oldSeq.getImgLoader() );
 
-		return new SpimData2(
+		final SpimData2 filtered = new SpimData2(
 				src.getBasePathURI(),
 				newSeq,
 				new ViewRegistrations( newViewRegs ),
@@ -308,6 +315,14 @@ public class Filter_Views extends AbstractBasic
 				new PointSpreadFunctions( newPsfs ),
 				newStitching,
 				new IntensityAdjustments( newIntensities ) );
+
+		// the masks of the views that are kept (a copy that remembers where the stored masks are: saving the filtered
+		// dataset to another location copies them there, see MaskTools.save)
+		final ViewMasks masks = src.getViewMasks().copy();
+		masks.retain( newSeq.getViewDescriptions().keySet() );
+		filtered.setViewMasks( masks );
+
+		return filtered;
 	}
 
 	private static boolean allInKeep(

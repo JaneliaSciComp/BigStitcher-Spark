@@ -38,6 +38,7 @@ import org.apache.spark.api.java.JavaSparkContext;
 import mpicbg.spim.data.sequence.ViewId;
 import net.preibisch.bigstitcher.spark.abstractcmdline.AbstractSelectableViews;
 import net.preibisch.bigstitcher.spark.util.Spark;
+import net.preibisch.bigstitcher.spark.util.ViewUtil;
 import net.preibisch.mvrecon.fiji.plugin.Embed_Interest_Points;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.XmlIoSpimData2;
@@ -143,6 +144,13 @@ public class SparkInterestPointEmbedding extends AbstractSelectableViews impleme
 
 		if ( views.size() < viewIdsGlobal.size() )
 			System.out.println( "NOTE: " + ( viewIdsGlobal.size() - views.size() ) + " of the selected views have no interest points '" + label + "' and are skipped." );
+
+		// views with masks: the cubes around the points are sampled from all pixels (multiview-reconstruction's PatchExtractor
+		// knows the footprint of a sheared view, not the masks), so a cube next to a masked region holds masked pixels
+		final String masksNotUsed = ViewUtil.masksNotUsed( dataGlobal, views, "Computing embeddings (embed-interestpoints)" );
+
+		if ( masksNotUsed != null )
+			System.out.println( masksNotUsed );
 
 		System.out.println( "label: " + label );
 		System.out.println( "model: " + modelSpec + " = " + driverModel );

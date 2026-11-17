@@ -31,6 +31,7 @@ import net.imglib2.Cursor;
 import net.imglib2.FinalInterval;
 import net.imglib2.Interval;
 import net.imglib2.RandomAccessibleInterval;
+import net.imglib2.RealInterval;
 import net.imglib2.converter.Converters;
 import net.imglib2.img.Img;
 import net.imglib2.img.array.ArrayImgs;
@@ -45,6 +46,9 @@ import net.imglib2.view.Views;
 import net.preibisch.bigstitcher.spark.util.ViewUtil;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
+import net.preibisch.mvrecon.process.validregion.BinaryMask;
+import net.preibisch.mvrecon.process.validregion.BlockValidity.Validity;
+import net.preibisch.mvrecon.process.validregion.ViewMaskRegion;
 
 /**
  * Renders the coverage mask of one fusion grid block: every output pixel of the block is mapped
@@ -54,6 +58,15 @@ import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
  * loader places it and not the zero-padded canvas. Backs the {@code --coverageMasks} mode of
  * {@code SparkFusion} ({@code --masks} until 2026-11-17), which writes these masks instead of fused
  * intensities. These are not the per-view input masks of a dataset.
+ * <p>
+ * The per-view input masks of the dataset ({@code SpimData2.getViewMasks()}: stored masks and box sets) are
+ * used: a view that has one covers an output pixel only where, in addition, its mask is valid, by the rule of
+ * the fusion with n-linear interpolation (all source pixels of the interpolation are valid: the 2 x 2 x 2
+ * pixels of the view around the position; beyond the image the mask continues its border pixels, as the image
+ * does). The mask is looked up at full resolution on the pixels of the view as it is loaded
+ * ({@link ViewMaskRegion}; for a sheared view its canvas, onto which the mask of the raw stack is re-indexed).
+ * The positions are computed in double precision here, the fusion steps along a row in single precision: at
+ * positions that fall onto a pixel within rounding the two can differ.
  */
 public class GenerateComputeBlockMasks
 {
@@ -164,6 +177,13 @@ public class GenerateComputeBlockMasks
 			final AffineTransform3D viewToBox = extent.isImageBox() ? null : extent.viewToBox();
 			final AffineTransform3D model = registrations.get( viewId );
 
+			// where the view may be used: its mask (stored mask AND box set) on the pixels of the view, if it has one
+			final ViewMask viewMask = ViewMask.of( data, viewId, model, fusedBlock );
+
+			// no pixel of the view that this block could see is valid
+			if ( viewMask != null && viewMask.nothingValid() )
+				continue;
+
 			final double[] min = new double[ 3 ];
 			final double[] max = new double[ 3 ];
 
@@ -179,6 +199,9 @@ A:			while ( c.hasNext() )
 
 				c.localize(l);
 				model.applyInverse(l, l);
+
+				if ( viewMask != null && !viewMask.isValid( l ) )
+					continue;
 
 				if ( viewToBox != null )
 					viewToBox.apply(l, l);
@@ -216,6 +239,116 @@ A:			while ( c.hasNext() )
 					new FloatType());
 
 			//N5Utils.saveBlock(sourceFloat, executorVolumeWriter, n5Dataset, gridBlock[2]);
+		}
+	}
+
+	/**
+	 * The mask of one view (its stored mask AND its box set) for one fused block: the part of the mask that the
+	 * block can see, read once, and the test of the fusion for a position in the pixels of the view.
+	 */
+	static class ViewMask
+	{
+		/** the pixels of the view the block can see, clamped to the image (the mask continues its border pixels) */
+		private final long[] min, max;
+
+		/** the mask on those pixels (0 = invalid), {@code null} if all of them are valid or none is */
+		private final byte[] values;
+
+		private final boolean allValid;
+
+		private final int w, h;
+
+		private ViewMask( final long[] min, final long[] max, final byte[] values, final boolean allValid )
+		{
+			this.min = min;
+			this.max = max;
+			this.values = values;
+			this.allValid = allValid;
+			this.w = ( int ) ( max[ 0 ] - min[ 0 ] + 1 );
+			this.h = ( int ) ( max[ 1 ] - min[ 1 ] + 1 );
+		}
+
+		/**
+		 * @param data the dataset (its masks)
+		 * @param viewId the view
+		 * @param model the transformation of the pixels of the view (as it is loaded, full resolution) to the fused image
+		 * @param fusedBlock the block of the fused image
+		 * @return the mask of the view for the block, {@code null} if the view has no mask
+		 */
+		static ViewMask of( final SpimData2 data, final ViewId viewId, final AffineTransform3D model, final Interval fusedBlock )
+		{
+			if ( !data.getViewMasks().hasMask( viewId ) )
+				return null;
+
+			final Interval image = new FinalInterval( ViewUtil.getDimensions( data, viewId ) );
+
+			final BinaryMask mask = ViewMaskRegion.onLevel(
+					data.getViewMasks(),
+					viewId,
+					data.getSequenceDescription().getViewDescription( viewId ).getViewSetup(),
+					new double[] { 1, 1, 1 },
+					image.dimensionsAsLongArray() );
+
+			if ( mask == null )
+				return null;
+
+			// the pixels of the view around the positions of the block: the 2 x 2 x 2 pixels of every position
+			final RealInterval bounds = model.inverse().estimateBounds( fusedBlock );
+			final long[] min = new long[ 3 ];
+			final long[] max = new long[ 3 ];
+
+			for ( int d = 0; d < 3; ++d )
+			{
+				min[ d ] = clamp( ( long ) Math.floor( bounds.realMin( d ) ) - 1, image.max( d ) );
+				max[ d ] = clamp( ( long ) Math.floor( bounds.realMax( d ) ) + 2, image.max( d ) );
+			}
+
+			final Interval pixels = new FinalInterval( min, max );
+			final Validity validity = mask.validity( pixels );
+
+			if ( validity != Validity.MIXED )
+				return new ViewMask( min, max, null, validity == Validity.ALL_VALID );
+
+			return new ViewMask( min, max, mask.read( pixels ), false );
+		}
+
+		private static long clamp( final long value, final long max )
+		{
+			return Math.max( 0, Math.min( max, value ) );
+		}
+
+		/** @return whether no pixel of the view that the block can see is valid */
+		boolean nothingValid()
+		{
+			return values == null && !allValid;
+		}
+
+		/**
+		 * @param position a position in the pixels of the view (as it is loaded, full resolution)
+		 * @return whether all pixels of the view that the n-linear interpolation at that position reads are valid
+		 */
+		boolean isValid( final double[] position )
+		{
+			if ( values == null )
+				return allValid;
+
+			final long x0 = ( long ) Math.floor( position[ 0 ] );
+			final long y0 = ( long ) Math.floor( position[ 1 ] );
+			final long z0 = ( long ) Math.floor( position[ 2 ] );
+
+			for ( long z = z0; z <= z0 + 1; ++z )
+				for ( long y = y0; y <= y0 + 1; ++y )
+					for ( long x = x0; x <= x0 + 1; ++x )
+						if ( values[ ( int ) ( ( index( z, 2 ) * h + index( y, 1 ) ) * w + index( x, 0 ) ) ] == 0 )
+							return false;
+
+			return true;
+		}
+
+		/** the index of a pixel in the part of the mask that was read; a pixel beyond it is its border pixel */
+		private long index( final long p, final int d )
+		{
+			return Math.max( min[ d ], Math.min( max[ d ], p ) ) - min[ d ];
 		}
 	}
 }

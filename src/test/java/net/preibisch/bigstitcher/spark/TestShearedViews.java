@@ -77,9 +77,9 @@ import util.URITools;
  * less than a third: planning uses that footprint and not the canvas box (the views of a fusion block, the coverage
  * masks of {@code fusion}, the display range of {@code screenshot}), {@code split-images} refuses the dataset,
  * {@code apply-transformation} refuses a mirror in the pixel frame of the sheared view, and {@code clear-registrations}
- * treats the calibration with the leftover shear like any other entry. {@code stitching}, {@code match-intensities}
- * and {@code solve-intensities} refuse sheared views, {@code filter-views} keeps them sheared. For the ordinary view
- * nothing changes.
+ * treats the calibration with the leftover shear like any other entry. {@code stitching} refuses sheared views
+ * ({@code match-intensities} and {@code solve-intensities} did until 2026-11-17, see {@code TestSparkIntensity}),
+ * {@code filter-views} keeps them sheared. For the ordinary view nothing changes.
  */
 public class TestShearedViews
 {
@@ -190,13 +190,13 @@ public class TestShearedViews
 	}
 
 	/**
-	 * The commands that cannot process sheared views yet refuse them before anything is computed or written, with one
-	 * message ({@code ViewUtil.shearedViewsNotSupported}): {@code stitching} (the phase correlation of BigStitcher),
-	 * {@code match-intensities} and {@code solve-intensities}. With only the ordinary view selected a command is not
-	 * refused.
+	 * The command that cannot process sheared views yet refuses them before anything is computed or written, with the
+	 * message of {@code ViewUtil.shearedViewsNotSupported}: {@code stitching} (the phase correlation of BigStitcher).
+	 * With only the ordinary view selected it is not refused. {@code match-intensities} and {@code solve-intensities}
+	 * no longer refuse sheared views (multiview-reconstruction's intensity matching knows them, {@code TestSparkIntensity}).
 	 */
 	@Test
-	public void stitchingAndIntensityCommandsRefuseShearedViews() throws Exception
+	public void stitchingRefusesShearedViews() throws Exception
 	{
 		final byte[] before = Files.readAllBytes( xml );
 		final String selected = " is not supported for sheared (stage-scanned) views yet: 1 of the 2 selected views are sheared (e.g. tpId=0 setupId=0).";
@@ -206,20 +206,6 @@ public class TestShearedViews
 		assertTrue( output.toString().contains( "Pairwise stitching (stitching)" + selected ), output.toString() );
 		assertTrue( output.toString().contains( "Please align sheared tiles with interest points" ), output.toString() );
 		assertArrayEquals( before, Files.readAllBytes( xml ) );
-
-		final Path matches = tempDir.resolve( "matches" );
-
-		output = new StringBuilder();
-		assertNotEquals( 0, run( new SparkIntensityMatching(), output, "-x", xml.toString(), "-o", matches.toUri().toString(), "--localSparkBindAddress" ) );
-		assertTrue( output.toString().contains( "Intensity matching (match-intensities)" + selected ), output.toString() );
-		assertFalse( Files.exists( matches ) );
-
-		final Path coefficients = tempDir.resolve( "coefficients.n5" );
-
-		output = new StringBuilder();
-		assertNotEquals( 0, run( new IntensitySolver(), output, "-x", xml.toString(), "--matchesPath", matches.toUri().toString(), "-o", coefficients.toString() ) );
-		assertTrue( output.toString().contains( "Solving intensity coefficients (solve-intensities)" + selected ), output.toString() );
-		assertFalse( Files.exists( coefficients ) );
 
 		// the ordinary view alone is not refused (one view: there is no pair to stitch)
 		output = new StringBuilder();

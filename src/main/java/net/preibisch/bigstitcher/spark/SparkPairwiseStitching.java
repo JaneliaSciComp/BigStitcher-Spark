@@ -142,6 +142,12 @@ public class SparkPairwiseStitching extends AbstractSelectableViews
 		if ( refused != null )
 			throw new IllegalArgumentException( refused );
 
+		// views with masks: the phase correlation of BigStitcher does not know masks either, it uses all pixels
+		final String masksNotUsed = ViewUtil.masksNotUsed( dataGlobal, viewIdsGlobal, "Pairwise stitching (stitching)" );
+
+		if ( masksNotUsed != null )
+			System.out.println( masksNotUsed );
+
 		System.out.println( "\nDebugging ViewDescriptions ... " );
 		for ( final ViewId v : viewIdsGlobal )
 		{

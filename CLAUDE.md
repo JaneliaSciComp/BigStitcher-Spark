@@ -26,6 +26,8 @@ mvn clean install -DskipTests
 - `process.interestpointdetection.{NoiseFloor, InterestPointTools, OverlappingRegions, methods.dog.DoGImgLib2, methods.scalespace.{DoGScaleSpace, ScaleSpaceParameters}}` — detection per block, the overlapping regions and their combine (`--overlappingOnly`), the noise-floor threshold, the cross-block duplicate merge of the scale space
 - `process.downsampling.DownsampleTools` (`openAndDownsampleDetailed` + `Opened`, `openDownsampled2`) and `process.validregion.{ValidRegion, BinaryMask, BlockValidity}` — how the detection opens a view and where its pixels may be used (sheared views), the level the fusion opens (prefetch)
 - `process.fusion.blk.ShearedViews` + `fiji.spimdata.{shear.*, ViewExtent, imgloaders.shear.*}` — sheared (stage-scanned) views: refusals and warnings of the fusion, the shear of a view setup, the extent of a view, the loader of the canvas
+- `fiji.spimdata.masks.{ViewMasks, MaskTools, MaskStore, MaskBox, StoredMask}` + `fiji.plugin.Import_Masks` + `process.fusion.blk.MaskedViews` + `process.validregion.ViewMaskRegion` — per-view masks: the masks of a dataset, what `import-masks` does, which fusion types masks allow, the mask of a view on the pixels of a level (coverage masks)
+- `process.fusion.intensity.{IntensityCorrectionPipeline, IntensityThresholds}` — the steps `match-intensities` / `solve-intensities` run (pairs, bleachers, `matchPair`, `solve`) and the record of the matching
 - `fiji.plugin.Filter_Detections` + `fiji.spimdata.interestpoints.{InterestPointFilter, VirtualFilteredInterestPoints}` — filtered labels (`filter-interestpoints`, `clear-interestpoints`, `split-images`)
 - `fiji.spimdata.{SpimData2, XmlIoSpimData2, imgloaders.AllenOMEZarrLoader, imgloaders.splitting.*, interestpoints.*}`
 - `util.URITools` — used everywhere for URI parsing and `instantiateN5Writer`
@@ -70,6 +72,7 @@ src/main/java/net/preibisch/bigstitcher/spark/
 ├── CreateFusionContainer.java            # Phase 1: container metadata setup
 ├── DefineDataset.java                    # 'Define Multi-View Dataset' for one image file per view (virtual Bio-Formats loader, filemap2)
 ├── FilterInterestPoints.java             # filtered labels of interest points (driver-only)
+├── ImportMasks.java                      # per-view masks: import, boxes, remove (driver-only, mvr's MaskTools)
 ├── SparkInterestPointEmbedding.java      # embeddings of interest points (pcmatch's ONNX model in Java), one task per view
 ├── Filter_Views.java                     # New: filter SpimData2 XML by attributes
 ├── IntensitySolver.java
@@ -327,16 +330,14 @@ setup attribute (`spimdata.shear.Shear`, read with `Shear.of( setup )`), the lef
   without coefficients exactly when the library has the warning is asserted too.
 - **Other commands** (second package). One helper for "not yet": `ViewUtil.shearedViewsNotSupported( data, views, what, why )`
   (message or null; to enable a command remove its call): `stitching` (BigStitcher's phase correlation, design 12.2),
-  `match-intensities` and `solve-intensities` (mvr's intensity matching was being adapted, its commit a28a74952 has it for
-  sheared views; this project's own pair loop, design 12.1, is not adapted yet, so the refusal stays until then; the
-  solver's output container is now created after the check), `detect-interestpoints --medianFilter`. Checked and fine without a change: `create-fusion-container`
+  `detect-interestpoints --medianFilter` (until the third package also `match-intensities` and `solve-intensities`). Checked and fine without a change: `create-fusion-container`
   (bounding box and anisotropy from mvr), `match-interestpoints` (pairs and the overlap filter of the points in mvr, by extent),
   `filter-interestpoints`, `clear-interestpoints` (points only), `filter-views` (keeps the view setups with their shear and the
   loader; test), `define-dataset` (new datasets are never sheared), `downsample` and `overlay-landmarks` (fused volumes),
   `embed-interestpoints` (the Spark side has no sizes or pixels; whether cubes at the slanted faces see padding is mvr's
   `PatchExtractor`). `transform-points` takes points in the pixels of the view as loaded, the canvas, and says so for a sheared view.
-  Found on the way, not changed: `match-intensities` with a selection that has no overlapping pair fails in `sc.parallelize( .., 0 )`
-  and leaves its Spark context open.
+  (`match-intensities` / `solve-intensities` no longer refuse sheared views, and the crash of `match-intensities` without an
+  overlapping pair is fixed: third package, "Per-view masks" below.)
 - **Block size for sheared views**: a block of k planes covers `|n| (k - 1)` more of the canvas than the raw stack is wide, so
   with the default 512,512,128 few blocks are pure padding (worked out for View_A's geometry, 13.5 px/plane, not run: about a
   quarter of the blocks dropped, of a canvas that is 58% padding); flat blocks (512,512,16) drop about half. The padding inside
@@ -345,7 +346,7 @@ setup attribute (`spimdata.shear.Shear`, read with `Shear.of( setup )`), the lef
   its own); a Spark command of a test costs 1 to 5 s of context start, the scale space on the 165x64x24 canvas 4 s per view. The
   suite takes about 3 min 40 s (77 tests; 2 min before the two packages on sheared views).
 - **`fusion --coverageMasks` / `--coverageMaskOffset`** are the former `--masks` / `--maskOffset` (no alias: "masks" is kept for
-  per-view input masks) and paint the extent of the views.
+  per-view input masks) and paint the extent of the views, since the third package where the mask of a view is valid.
 - **`apply-transformation`** refuses a transform that mirrors (`mirrors()`: negative determinant, so `--mirror`, but also such a
   `--scale` or `--affine`) together with `--applyFirst` when a selected view is sheared: at the pixel end of the list it would
   mirror the leftover shear as well. **`clear-registrations`** needed no change for the calibration with the leftover (it never
@@ -360,6 +361,139 @@ setup attribute (`spimdata.shear.Shear`, read with `Shear.of( setup )`), the lef
   JUnit platform launcher (`~/.m2/.../junit-platform-launcher`) on a class path that has that copy's `target/classes` and
   `target/test-classes` before this project's classes and its dependencies (`mvn dependency:build-classpath`). All 77 tests
   passed that way on a28a74952 as well.
+
+## Per-view masks, intensities of sheared views (third package, 2026-11-17)
+
+mvr 11.0.0-SNAPSHOT of commit 403c00289 has per-view masks (design 7.3, 9.1, 16.6 of mvr's `shearing-masks-design.md`:
+`SpimData2.getViewMasks()`, never null; box sets in the XML section `<ViewMasks>`, stored masks in `masks.zarr` next to the XML;
+`ValidRegion.of( vd, opened, masks )`; `BlkAffineFusion.init( ..., ViewMasks, ... )`; `MaskedViews`) and intensity matching for
+sheared views (its commit a28a74952). This project's part (design 12.1):
+
+- **How tasks find the masks.** Nothing is passed. Every task loads the dataset from its XML (`Spark.getSparkJobSpimData2`), the
+  XML has the definitions and assignments, and `XmlIoSpimData2` sets the location of the stored masks to the directory of the XML
+  (`ViewMasks.getLocation()`; `MaskStore.get( dir )` is one instance per JVM and directory and keeps opened masks). So a mask
+  has to be saved with the XML before a Spark command runs (`import-masks` saves), and `masks.zarr` must be readable where the XML
+  is, also from the executors. Cloud URIs go through `URITools.getKeyValueAccess` in mvr; not tried (mvr says the same). One gap in
+  mvr: `URITools.saveSpimData` for `s3://` / `gs://` does not set the base path to the new XML's directory, so saving an XML to
+  another cloud directory does not copy the stored masks (for files it does, `MaskTools.save`).
+  `ViewUtil.missingMaskData( data, views )` (only metadata is read) is asked once on the driver by `fusion`,
+  `detect-interestpoints` and `match-intensities` before anything is computed: a mask whose data is gone would otherwise fail in
+  every task (and the fusion's retry loop would end in `System.exit( 1 )`). mvr's `MaskStore` looks whether an opened mask still
+  exists at most every `existenceCheckMillis` (2 s), so tests that delete a `masks.zarr` set it to 0.
+- **`fusion`**: `BlkAffineFusion.init( ..., dataLocal.getViewMasks(), ... )` instead of `initWithIntensityCoefficients` (the same
+  result without masks, bit for bit). **Default or asked for:** the field `fusionType` is `null` until picocli sets it
+  (`-f`), `call()` remembers `fusionTypeRequested = fusionType != null` and then puts `defaultFusionType` (`AVG_BLEND`) in (the
+  pattern of `blockScaleString`). `maskedViewsFusionType( data, views, type, requested )` on the driver, after the views are
+  known and before the Spark context: no fused view has a mask = the type as it is; `MaskedViews.refusal( type )` null = the type;
+  otherwise requested = the refusal is printed and nothing is computed, default = `MaskedViews.fallback` (AVG) with
+  `MaskedViews.fallbackMessage`. **One type per run** (design: not stated): the views of all volumes of the run decide, so a
+  channel without masks is averaged too when another channel of the same run has masks; fuse it on its own (`-c` / `-t`) to
+  blend it. Not asked in `--coverageMasks` mode. `-fm THIN_PLATE_SPLINE`: `SplitImgLoaderThinPlateSplineFusion` takes no
+  masks, so `maskedViewsRefuseThinPlateSpline( data )` refuses a dataset in which any view has a mask, before the "please split
+  the dataset" message (splitting refuses masks as well). Views per block (`OverlappingViews`) and prefetch still go by the
+  extent: a block that only masked pixels of a view reach opens the view and fuses nothing from it.
+  Measured (`TestSparkMaskedFusion`: two tiles of 64x40x16 with 20 px of overlap, masked pixels hold 60000, 8 blocks): AVG,
+  LOWEST_VIEWID_WINS, CLOSEST_PIXEL_WINS, DEEPEST_INSIDE_WINS, for boxes and for stored masks (one at a downsampling of (2,2,1)):
+  0 of 69,120 pixels differ from `BlkAffineFusion` with the masks on the whole bounding box (bitwise), maximum 1099 (the same
+  fusion without masks: 60000, 10,000 to 16,000 pixels differ). Sheared views with masks (`TestImportMasks`: the two tiles after
+  `resave --shearX 2`, stored masks, a box and a world box): 0 of 88,320 pixels differ, 20,985 from the fusion without masks.
+- **`fusion --coverageMasks`** (`GenerateComputeBlockMasks.ViewMask`): a view with a mask covers a pixel where its extent does
+  (as before) and all pixels of the view that the n-linear interpolation at that position reads are valid: the 2 x 2 x 2 cell from
+  `floor( position )` on, beyond the image the border pixel (the rule of mvr's `TransformedMask`, which is package-private; the
+  mask is `ViewMaskRegion.onLevel` at full resolution, for a sheared view on the canvas, read once per block and view for the
+  bounding box of the block in the view, unless `validity()` says all or nothing). Positions are computed in double here and in
+  float steps by the fusion, so on positions within rounding of a pixel the two can differ. Measured: equal to the definition for
+  every pixel, and every pixel with fused data is covered; the converse does not hold on the last pixel layer of a view (x, y or
+  z = size - 1), where the coverage (extent) is set and mvr's fusion has no data, with or without masks (6,525 of 69,120 pixels
+  without masks in the fixture; nothing new).
+- **`detect-interestpoints`**: `ValidRegion.of( vd, opened, data.getViewMasks() )` in the block tasks and in the noise-floor
+  tasks, and on the driver `OpenedView.validRegion( setup, masks, view )` (the one-argument version is the footprint only), so
+  everything that was built for footprints holds for masks: masked blur and no peak next to an invalid pixel (in mvr), blocks
+  with `ALL_INVALID` get no task, `regionSize` counts valid pixels (`--maxSpotsPerOverlap`). The driver reads stored masks for
+  that (what the blocks need). The log lines keep their text for sheared views without masks (tests pin them) and say "outside
+  the valid regions of N view(s), M of them with a mask" otherwise. `--medianFilter` is refused for views with masks (design:
+  not stated; the median would be taken over masked pixels, as over padding for sheared views). Masks are not recorded in the
+  parameters string of a label (mvr's decision). Measured (`TestSparkMaskedDetection`, two tiles of beads, masks as boxes and
+  as stored masks, the second tile with a box that excludes two of its eight blocks): DoG in one block per view = the points of
+  mvr's `DoG` driver with `masks` (13 / 19 and 14 / 23 points; positions within 1e-4, the float of the store; response, sigma
+  and intensity identical); DoG in 32x32x8 blocks: all points are points of the driver, 3 / 0 lost at faces between blocks;
+  scale space in 64x64x8 blocks = the points of mvr's `ScaleSpace` driver (14 / 23); no point on or next to a masked pixel
+  while the driver without masks has 4 to 7 points on masked pixels per view; 2 of 16 blocks dropped; the pooled noise floor
+  equals mvr's `NoiseFloor.estimate( ..., masks, ... )` to the last bit; a view without a mask has the same points before and
+  after the dataset got masks, bit for bit (28 points).
+- **`import-masks`** (`ImportMasks`, driver-only; shims, `BigStitcherSpark.COMMANDS`, `install`, `install-release`, `.gitignore`,
+  `TestBigStitcherSpark`). Options: the view selection of `AbstractSelectableViews`; `-m/--mask <path or pattern>` with
+  `--assign ALL|PER_CHANNEL|PER_VIEW` (default: by the placeholders of the path, `ImportMasks.assignment`; checked with mvr's
+  `Import_Masks.checkPath`), `--maskPlane AUTO|XYZ|XY|XZ|YZ`, `--maskDownsampling x,y,z`; `--addBox` / `--subtractBox`
+  (`minX,minY,minZ,maxX,maxY,maxZ`, `-inf` / `inf` / `*` = open; pixels of the stored image of each view), `--addWorldBox` /
+  `--subtractWorldBox` (six values, or the name of a bounding box of the project; `MaskTools.addWorldBox` freezes it with each
+  view's registration), all four repeatable; `--remove`, `--removeBoxes`; `--dryRun`. Order in one call: remove, import, boxes;
+  nothing given = list (`MaskTools.describe`). It calls `MaskTools.importMasks` / `addBox` / `addWorldBox` / `removeMasks` /
+  `removeBoxes` and saves the XML over the input (no `-xo`). Decisions the design did not state: a failed import throws
+  (non-zero exit) and leaves the XML as it was, but masks of a pattern that were copied before the failing one stay in
+  `masks.zarr`, unused (mvr never deletes implicitly); `--dryRun` resolves the pattern per view and copies nothing; a split
+  dataset is refused for adding masks (masks on split views are "to define"; `--remove` is allowed); no action history record
+  (mvr has none for masks). The copy runs on the driver (`MaskStore.write`), it is not distributed.
+  `TestImportMasks`: after one mask for all / per channel at (2,2,1) / per view from groups of one container / a 2D XZ mask, the
+  dataset equals the one mvr's own import makes of a twin dataset: definitions, assignments, the `<ViewMasks>` text of the XML,
+  the names and levels in `masks.zarr`, and the valid pixels of every view (`ViewMaskRegion.onLevel`); boxes equal mvr's
+  definition; a world box stays on its pixels when the view is moved with `apply-transformation`; on a sheared dataset a box
+  in the pixels of a view is a box of its raw stack and a world box is slanted in it (checked on the canvas pixel by pixel).
+  Seen in mvr: `MaskTools.importMask` with a container URI that ends in `/` (`Path.toUri()` of an existing directory) names the
+  mask `mask` instead of after the container (`MaskTools.defaultName`); `importMasks` (strings) does not.
+- **Dataset copies.** `filter-views` builds its dataset by hand (`Filter_Views.buildFiltered`, not `reduceSpimData2`) and dropped
+  the masks: it now sets `src.getViewMasks().copy()` with `retain( kept views )`, as `reduceSpimData2` does. (It still drops the
+  action history and the display settings, as before; not part of this.) With `-xo` in another directory the save copies the
+  stored masks the kept views use (`MaskTools.save`, because `URITools.saveSpimData` moves the base path): tested, also that the
+  copy is read after the original `masks.zarr` is deleted. `resave`: carries masks in all three paths (dataset as loaded,
+  `reduceSpimData2`, `ShearResave.shearedDataset`), copies `masks.zarr` when the XML goes elsewhere, and after a resave with a
+  new shear the valid region of the canvas is the mask of the raw stack re-indexed (tested pixel by pixel); no code change.
+  `split-images`: `SplittingTools.refusal( data )` next to the refusal for sheared views. `define-dataset`: `new SpimData2` has
+  an empty `ViewMasks`, nothing to do. Every command that loads and saves the XML keeps the section.
+- **`match-intensities` / `solve-intensities`** no longer refuse sheared views and run the steps of mvr's
+  `IntensityCorrectionPipeline` (which is written for it) instead of calling `IntensityCorrection` and looping themselves:
+  `bounds` + `footprints` + `overlappingPairs( views, bounds, footprints )` (exact pairs) and `bleachers` on the driver, one task
+  per pair with `matchPair( dataLocal, a, b, null, bleachers, p )`, `IntensityThresholds.writeDone( uri, p.toString() )` at the
+  end (`matching-done.txt`), and `IntensityCorrectionPipeline.solve( matches, null, null, p )` in the solver, with the bleach
+  factor and rule parsed from that record (`Parameters.bleachFactor( text )` / `maskedBleaching( text )`), which the pipeline's
+  solve stores with the coefficients (`Coefficients.withBleachFactor / withMaskedBleaching`; attributes `bleachFactor`,
+  `maskedBleaching` of the datasets) and `fusion --intensityN5Path` reads back through `IntensityCorrection.readCoefficients`
+  (mvr's fusion then counts with `Bleaching.of`, among the views of the block). New options: `--bleachFactor` (this branch had
+  no bleaching at all, and the rule is meaningless without a factor) and `--maskedBleaching`. `parameters()` of both commands
+  build the pipeline's `Parameters`; **unchanged for existing datasets**: the matching fits a plain affine model
+  (`TransformationModel.AFFINE`, both regularizations `NONE`, which is `new AffineModel1D()` of the calls it made before), the
+  solve uses the pipeline's default (affine regularized by translation and identity at 0.01 = the earlier
+  `regularizedAffineModel1D( 0.01, 0.01 )`), fixed threshold. Because the two models differ, the reference of the tests is the
+  pipeline's steps with these two parameter sets, not `IntensityCorrectionPipeline.compute` (one model for both). Not added:
+  per-view thresholds (LI / OTSU, `thresholds.txt`, `--minSignal`, `--backgroundWeight`), `MEDIAN`, model options; the branch
+  `origin/zarrv3-intensity-updates` has them on the same pipeline calls (and makes a missing `matching-done.txt` an error;
+  here matches without it are solved without a bleach factor, with a note). No pair: the pairs are computed before the Spark
+  context is created, an empty list prints a message, writes the record and returns (it failed in `sc.parallelize( .., 0 )`
+  and left the context open); `sc.close()` is in a `finally`. `p.validate()` runs on the driver. Masks: the tasks hand the
+  dataset they loaded to mvr, which takes the masks from it; in mvr 403c00289 the matching does not look at masks yet (being
+  added there), so until then `--maskedBleaching` changes nothing numerically and masked pixels are matched.
+  Measured (`TestSparkIntensity`, two sheared tiles, 36 px of overlap, the second with a gain of 1.3, 2x2x1 coefficients at
+  render scale 0.5): the match files are text-identical to those the pipeline's `matchPair` gives (HISTOGRAM, also with
+  `--bleachFactor 0.1` with and without `--maskedBleaching`; RANSAC: identical in this test as well, though its samples come from
+  one random generator of the JVM); coefficients within 3e-10 of the pipeline's solve, which is the solver's own run-to-run
+  noise (tests allow 1e-6); the fusion with the stored coefficients (bleach factor 0.1) differs in 0 of 958,160 pixels from
+  mvr's fusion with them and in 114,840 from the same coefficients without the factor; ordinary views: matches identical to
+  `IntensityCorrection.matchHistograms` as called before, coefficients within 4e-11 of `IntensityCorrection.solve`.
+  Not accessible in mvr (only tests needed it): the type of `ViewPairCoefficientMatches.coefficientMatches()`,
+  `IntensityMatcher.CoefficientMatch`, is a public class nested in the package-private `IntensityMatcher`, so its getters cannot
+  be called from outside the package (the tests compare the text files of `ViewPairCoefficientMatchesIO`); `Coefficients` has
+  no public access to its values (the tests read the datasets).
+- **Other commands and masks.** `stitching` (still refuses sheared views) and `embed-interestpoints` print
+  `ViewUtil.masksNotUsed`: BigStitcher's phase correlation and mvr's `PatchExtractor` (which knows the footprint of a sheared
+  view, `Pyramid.of` takes no masks) use all pixels. `screenshot` shows the views as BigDataViewer does and estimates `--auto`
+  ranges from all pixels inside the extent, masked ones included (no warning). `match-interestpoints`, `solver`,
+  `filter-interestpoints`, `clear-interestpoints`, `transform-points` work on points, `downsample` and `overlay-landmarks` on
+  fused volumes, `create-fusion-container` on extents (a masked border does not shrink the bounding box), `clear-registrations`
+  and `apply-transformation` on registrations (a world box is frozen, it stays on the data): nothing to do.
+- **Tests**: `MaskTestData` (two tiles on mvr's `MaskTestTools.dataset`, masks as boxes or stored, poisoned pixels, beads),
+  `TestSparkMaskedFusion` (4 s within the suite), `TestSparkMaskedDetection` (9 s), `TestImportMasks` (12 s),
+  `TestSparkIntensity` (10 s): 14 tests, the suite has 91. Two existing expectations changed, both by intent:
+  `TestShearedViews.stitchingRefusesShearedViews` lost its two intensity refusals, `TestBigStitcherSpark` counts 22 commands.
 
 ## Recent Themes (November 2026): dataset definition and transformations from the command line
 
@@ -552,7 +686,7 @@ Cluster/cloud: submit the cluster jar via `spark-submit --class net.preibisch.bi
 - One shade execution in `<build>`, gated by properties: `fatjar.skip` (default true), `fatjar.classifier`,
   `spark.scope` (`provided` by default; the `fatjar-local` profile sets `compile`). The thin main artifact is
   never replaced, so `release:perform` deploys are unaffected. Two `mvn` runs are needed for two jars.
-- Manifest (`ManifestResourceTransformer`): `Main-Class` = `BigStitcherSpark` (picocli dispatcher, 17 subcommands
+- Manifest (`ManifestResourceTransformer`): `Main-Class` = `BigStitcherSpark` (picocli dispatcher, 22 subcommands
   = shim names), `Add-Opens` = the module flags from `install` (honoured only by `java -jar`), `Implementation-Version`.
   `BigStitcherSpark.main` defaults `spark.master=local[*]` and sets the two `-D` props the shims pass.
 - Bundling Spark needs `Log4j2PluginCacheFileTransformer` (three jars ship `Log4j2Plugins.dat`) and excluding

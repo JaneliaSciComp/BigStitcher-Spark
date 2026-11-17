@@ -93,16 +93,19 @@ import net.preibisch.bigstitcher.spark.util.Import;
 import net.preibisch.bigstitcher.spark.util.N5Util;
 import net.preibisch.bigstitcher.spark.util.RetryTrackerSpark;
 import net.preibisch.bigstitcher.spark.util.Spark;
+import net.preibisch.bigstitcher.spark.util.ViewUtil;
 import net.preibisch.mvrecon.fiji.plugin.fusion.FusionGUI.FusionType;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.boundingbox.BoundingBox;
 import net.preibisch.mvrecon.fiji.spimdata.imgloaders.splitting.SplitViewerImgLoader;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPoints;
+import net.preibisch.mvrecon.fiji.spimdata.masks.MaskTools;
 import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
 import net.imglib2.realtransform.ThinplateSplineTransform;
 import net.preibisch.mvrecon.process.fusion.blk.BlkAffineFusion;
 import net.preibisch.mvrecon.process.fusion.blk.BlkThinPlateSplineFusion;
 import net.preibisch.mvrecon.process.fusion.blk.DisplacementFieldN5Tools;
+import net.preibisch.mvrecon.process.fusion.blk.MaskedViews;
 import net.preibisch.mvrecon.process.fusion.blk.ShearedViews;
 import net.preibisch.mvrecon.process.fusion.blk.SplitImgLoaderThinPlateSplineFusion;
 import net.preibisch.mvrecon.process.fusion.blk.SplitImgLoaderThinPlateSplineFusion.LandmarkRecord;
@@ -128,11 +131,18 @@ import util.URITools;
  * thin-plate-spline ({@link FusionMethod#THIN_PLATE_SPLINE}, using cached displacement fields).
  * Optionally applies intensity-correction coefficients, prefetches the required input blocks per
  * job, or writes coverage masks instead of fused intensities ({@code --coverageMasks}: where the
- * views have data; until 2026-11-17 {@code --masks}, a name that is kept free for per-view input masks).
+ * views have data and may be used; until 2026-11-17 {@code --masks}, a name that is kept free for per-view input masks).
  * <p>
  * Sheared (stage-scanned) views are fused by multiview-reconstruction's block-based affine fusion from their
  * valid region ({@link ShearedViews}); what does not work for them is refused or announced once on the driver,
  * before anything is computed ({@link #shearedViewsCheck}).
+ * <p>
+ * Views with masks (the dataset's {@code ViewMasks}: stored masks in {@code masks.zarr} next to the XML, box sets in
+ * the XML) are fused inside their masks by the same fusion ({@link MaskedViews}); every task loads the dataset from
+ * its XML and finds the masks with it. Blending towards the edge of a mask does not exist yet: the default fusion
+ * type falls back to the plain average for such views, a blended or content-based type that was asked for is refused
+ * before anything is computed ({@link #maskedViewsFusionType}), as is the thin-plate-spline fusion, which does not
+ * know masks.
  */
 public class SparkFusion extends AbstractInfrastructure implements Callable<Void>, Serializable
 {
@@ -154,7 +164,7 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 	@Option(names = "--blockScale", description = "how many blocks to use for a single processing step, e.g. 4,4,1 means for blockSize a 128,128,64 that each spark thread writes 512,512,64 (default: 4,4,1; NOT compatible with sharded containers)")
 	private String blockScaleString = null;
 
-	@Option(names = { "--coverageMasks" }, description = "save only the coverage masks: the maximum value where at least one of the views has data (inside its image, for a sheared view inside its raw stack and not in the padding around it) and 0 elsewhere; this will not fuse the images, currently only works for FusionMethod.AFFINE. This option was called --masks until 2026-11-17; that name no longer exists (there is no alias), it is reserved for per-view input masks")
+	@Option(names = { "--coverageMasks" }, description = "save only the coverage masks: the maximum value where at least one of the views has data (inside its image, for a sheared view inside its raw stack and not in the padding around it) that may be used (a view that has a mask: where its mask is valid) and 0 elsewhere; this will not fuse the images, currently only works for FusionMethod.AFFINE. This option was called --masks until 2026-11-17; that name no longer exists (there is no alias), it is reserved for per-view input masks")
 	private boolean coverageMasks = false;
 
 	@Option(names = "--coverageMaskOffset", description = "allows to make the coverage masks larger (+, the mask will include some background) or smaller (-, some fused content will be cut off), warning: in the non-isotropic coordinate space of the raw input images (default: 0.0,0.0,0.0). This option was called --maskOffset until 2026-11-17 (there is no alias)")
@@ -163,8 +173,13 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 	@Option(names = {"-f", "--fusion"}, description = "Strategy for merging overlapping views during fusion, supported: AVG, AVG_BLEND, "/*AVG_CONTENT, AVG_BLEND_CONTENT*/+", MAX_INTENSITY, LOWEST_VIEWID_WINS, HIGHEST_VIEWID_WINS, CLOSEST_PIXEL_WINS, DEEPEST_INSIDE_WINS (default: AVG_BLEND). "
 			+ "CLOSEST_PIXEL_WINS takes each pixel from the view whose center is closest; DEEPEST_INSIDE_WINS takes it from the view in which it lies deepest inside (farthest from the faces of that view's data), "
 			+ "the rule to use instead of CLOSEST_PIXEL_WINS for sheared (stage-scanned) views, whose data is a slanted box: it puts the seam of two sheared tiles in the middle of their overlap, parallel to their faces, "
-			+ "where CLOSEST_PIXEL_WINS hands over at the first or last planes of a stack (allowed, with a warning). Sheared views can be fused with every strategy listed here; only -fm AFFINE.")
-	private FusionType fusionType = FusionType.AVG_BLEND;
+			+ "where CLOSEST_PIXEL_WINS hands over at the first or last planes of a stack (allowed, with a warning). Sheared views can be fused with every strategy listed here; only -fm AFFINE. "
+			+ "Views with masks (import-masks) are fused inside their masks; blending towards the edge of a mask does not exist yet, so if a fused view has a mask the default becomes AVG (with a message) "
+			+ "and asking for AVG_BLEND is an error; only -fm AFFINE.")
+	private FusionType fusionType = null;
+
+	/** the fusion type that is used when none is asked for with {@code -f} */
+	public static final FusionType defaultFusionType = FusionType.AVG_BLEND;
 
 	@Option(names = {"-fm", "--fusionMethod"}, description = "The transformation models used for fusion, AFFINE or THIN_PLATE_SPLINE (TPS). TPS requires a split dataset with at least 2x2x2 split views (default: AFFINE).")
 	private FusionMethod fusionMethod = FusionMethod.AFFINE;
@@ -280,6 +295,12 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 			return null;
 		}
 
+		// whether a fusion type was asked for (-f); the default is replaced for views with masks, a request is not
+		final boolean fusionTypeRequested = fusionType != null;
+
+		if ( !fusionTypeRequested )
+			fusionType = defaultFusionType;
+
 		if ( timepointIndex != null && channelIndex == null || timepointIndex == null && channelIndex != null )
 		{
 			System.out.println( "You have to specify timepointId and channelId together, one alone does not work. timepointId =" + timepointIndex + ", channelId=" + channelIndex );
@@ -376,6 +397,16 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 			if ( shearedTPS != null )
 			{
 				System.out.println( shearedTPS );
+				return null;
+			}
+
+			// views with masks: the thin-plate-spline fusion does not know masks, it would fuse the masked pixels (and a
+			// dataset with masks cannot be split, so the advice below would lead nowhere)
+			final String maskedTPS = maskedViewsRefuseThinPlateSpline( dataGlobal );
+
+			if ( maskedTPS != null )
+			{
+				System.out.println( maskedTPS );
 				return null;
 			}
 
@@ -518,6 +549,27 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 		else
 		{
 			viewIdsGlobal = Import.getViewIds( dataGlobal );
+		}
+
+		// views with masks: the data of their stored masks has to be there (every task looks for it next to the XML)
+		final String missingMasks = ViewUtil.missingMaskData( dataGlobal, viewIdsGlobal );
+
+		if ( missingMasks != null )
+		{
+			System.out.println( missingMasks );
+			return null;
+		}
+
+		// views with masks: no blending towards the edge of a mask yet. The default falls back to the plain average, a
+		// type that was asked for and is not available is refused here (and not by every block)
+		if ( !coverageMasks )
+		{
+			final FusionType used = maskedViewsFusionType( dataGlobal, viewIdsGlobal, fusionType, fusionTypeRequested );
+
+			if ( used == null )
+				return null;
+
+			fusionType = used;
 		}
 
 		// sheared (stage-scanned) views: what is not available for them is refused here, what the fusion will do differently
@@ -853,7 +905,7 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 							// returns a zero-min interval
 							if ( fusionMethod == FusionMethod.AFFINE )
 							{
-								blockSupplier = BlkAffineFusion.initWithIntensityCoefficients(
+								blockSupplier = BlkAffineFusion.init(
 										conv,
 										dataLocal.getSequenceDescription().getImgLoader(),
                                         overlappingViews,
@@ -864,6 +916,7 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 										null, // map<old,new> will go here
 										1, // linear interpolation
 										coefficients, // intensity correction
+										dataLocal.getViewMasks(), // a view that has a mask is fused inside it (masks.zarr next to the XML the task loaded)
 										new BoundingBox( interval ),
 										(RealType & NativeType)type,
 										blockSize );
@@ -1136,6 +1189,72 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 			ShearedViews.warnOnce( ShearedViews.closestPixelWinsWarning );
 
 		return true;
+	}
+
+	/**
+	 * The fusion type for views with masks, decided once on the driver before anything is computed, with the rules and
+	 * the messages of multiview-reconstruction ({@link MaskedViews}, which the block-based fusion applies itself to
+	 * every block): blending towards the edge of a mask does not exist yet and the content-based weights do not know
+	 * masks, so {@code AVG_BLEND}, {@code AVG_BLEND_CONTENT} and {@code AVG_CONTENT} are not available if any of the
+	 * fused views has a mask. The default type then falls back to the plain average with a message; a type that was
+	 * asked for is an error. One type is used for the whole run, also for the volumes of it (channels, timepoints)
+	 * whose views have no mask.
+	 *
+	 * @param data the dataset
+	 * @param viewIds the views that are fused (all volumes of the run)
+	 * @param fusionType how the views are to be combined
+	 * @param requested whether that type was asked for ({@code -f}); otherwise it is the default
+	 * @return the fusion type to use, {@code null} if the fusion is refused (the reason was printed)
+	 */
+	protected static FusionType maskedViewsFusionType( final SpimData2 data, final List< ViewId > viewIds, final FusionType fusionType, final boolean requested )
+	{
+		if ( !MaskedViews.anyMask( data.getViewMasks(), viewIds ) )
+			return fusionType;
+
+		final List< ViewId > masked = ViewUtil.maskedViews( data, viewIds );
+
+		System.out.println( masked.size() + " of the " + viewIds.size() + " views that are fused have a mask (e.g. " + Group.pvid( masked.get( 0 ) ) + "), they are fused inside their masks:" );
+		MaskTools.describe( data, viewIds ).forEach( line -> System.out.println( "  " + line ) );
+
+		final String refused = MaskedViews.refusal( fusionType );
+
+		if ( refused == null )
+			return fusionType;
+
+		if ( requested )
+		{
+			System.out.println( refused + " Nothing was computed." );
+			return null;
+		}
+
+		final FusionType used = MaskedViews.fallback( fusionType );
+
+		System.out.println( MaskedViews.fallbackMessage( fusionType, used ) + " (No fusion type was asked for with -f.)" );
+		System.out.println( "FusionType: " + used );
+
+		return used;
+	}
+
+	/**
+	 * The thin-plate-spline fusion does not know the masks of views: it would fuse their masked pixels. It is refused
+	 * for a dataset in which a view has a mask (such a dataset cannot be split either, and the thin-plate-spline
+	 * fusion works on split datasets).
+	 *
+	 * @param data the dataset
+	 * @return {@code null} if no view of the dataset has a mask, otherwise the message
+	 */
+	protected static String maskedViewsRefuseThinPlateSpline( final SpimData2 data )
+	{
+		final List< ViewId > viewIds = new ArrayList<>( data.getSequenceDescription().getViewDescriptions().keySet() );
+		Collections.sort( viewIds );
+
+		final List< ViewId > masked = ViewUtil.maskedViews( data, viewIds );
+
+		if ( masked.isEmpty() )
+			return null;
+
+		return "FusionMethod.THIN_PLATE_SPLINE: not available for views with masks yet, and " + masked.size() + " of the " + viewIds.size() + " views of this dataset have a mask (e.g. " + Group.pvid( masked.get( 0 ) ) +
+				"). The thin-plate-spline fusion does not know masks and would fuse the masked pixels. Please fuse with -fm AFFINE, or remove the masks (import-masks --remove). Nothing was computed.";
 	}
 
 	/**

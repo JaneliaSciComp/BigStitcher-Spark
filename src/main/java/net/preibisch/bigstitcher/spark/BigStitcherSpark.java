@@ -77,6 +77,7 @@ public class BigStitcherSpark implements Runnable
 		// utils
 		COMMANDS.put( "define-dataset", DefineDataset.class );
 		COMMANDS.put( "apply-transformation", ApplyTransformation.class );
+		COMMANDS.put( "import-masks", ImportMasks.class );
 		COMMANDS.put( "split-images", SplitDatasets.class );
 		COMMANDS.put( "filter-views", Filter_Views.class );
 		COMMANDS.put( "downsample", SparkDownsample.class );

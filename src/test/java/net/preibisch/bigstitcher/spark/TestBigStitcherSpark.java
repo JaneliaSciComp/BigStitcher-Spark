@@ -39,7 +39,7 @@ public class TestBigStitcherSpark
 	static final Set< String > SHIM_NAMES = new LinkedHashSet<>( Arrays.asList(
 			"resave", "detect-interestpoints", "filter-interestpoints", "embed-interestpoints", "match-interestpoints", "stitching", "solver",
 			"match-intensities", "solve-intensities", "create-fusion-container", "fusion",
-			"define-dataset", "apply-transformation", "split-images", "filter-views", "downsample", "clear-interestpoints", "clear-registrations",
+			"define-dataset", "apply-transformation", "import-masks", "split-images", "filter-views", "downsample", "clear-interestpoints", "clear-registrations",
 			"transform-points", "overlay-landmarks", "screenshot" ) );
 
 	@Test
@@ -47,7 +47,7 @@ public class TestBigStitcherSpark
 	{
 		final CommandLine cl = BigStitcherSpark.commandLine();
 		assertEquals( SHIM_NAMES, cl.getSubcommands().keySet() );
-		assertEquals( 21, SHIM_NAMES.size() );
+		assertEquals( 22, SHIM_NAMES.size() );
 	}
 
 	@Test
@@ -60,6 +60,7 @@ public class TestBigStitcherSpark
 		assertEquals( 0, BigStitcherSpark.commandLine().execute( "define-dataset", "--help" ) );
 		assertEquals( 0, BigStitcherSpark.commandLine().execute( "apply-transformation", "--help" ) );
 		assertEquals( 0, BigStitcherSpark.commandLine().execute( "screenshot", "--help" ) );
+		assertEquals( 0, BigStitcherSpark.commandLine().execute( "import-masks", "--help" ) );
 	}
 
 	@Test

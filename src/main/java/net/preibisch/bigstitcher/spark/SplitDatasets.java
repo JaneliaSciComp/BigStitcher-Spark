@@ -81,7 +81,8 @@ import util.URITools;
  * reads the sub-volumes from the original data. The split intervals, the interest points of the new
  * views and their correspondences are computed as Spark tasks; optionally fake corresponding interest
  * points are added to the overlaps of the split views ({@code --fakeInterestPoints}). Datasets with
- * sheared (stage-scanned) view setups are refused: splitting sheared views is not supported yet.
+ * sheared (stage-scanned) view setups are refused: splitting sheared views is not supported yet. So are datasets
+ * whose views have masks ({@code SplittingTools.refusal}): the split views would lose them.
  */
 public class SplitDatasets extends AbstractBasic
 {
@@ -185,6 +186,13 @@ public class SplitDatasets extends AbstractBasic
 		if ( !shearedSetups.isEmpty() )
 			throw new IllegalArgumentException( "Splitting sheared views is not supported yet: " + shearedSetups.size() + " of the " + dataGlobal.getSequenceDescription().getViewSetupsOrdered().size() +
 					" view setups of this dataset are sheared (stage-scanned), e.g. view setup " + shearedSetups.get( 0 ) + ". Nothing was written." );
+
+		// a dataset with masks cannot be split yet either (what the mask of a part of a view is has not been defined, the
+		// split views would lose their masks silently): multiview-reconstruction's rule and message
+		final String maskRefusal = SplittingTools.refusal( dataGlobal );
+
+		if ( maskRefusal != null )
+			throw new IllegalArgumentException( maskRefusal + " Nothing was written." );
 
 		final URI xmlOutURI = xmlOutURIString != null ? URITools.toURI( xmlOutURIString ) : defaultSplitXmlOut( xmlURI );
 		System.out.println( "xmlout: " + xmlOutURI );

@@ -50,9 +50,14 @@ import net.imglib2.util.Intervals;
 import net.imglib2.util.Pair;
 import net.imglib2.view.IntervalView;
 import net.imglib2.view.MixedTransformView;
+import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
 import net.preibisch.mvrecon.fiji.spimdata.imgloaders.shear.ShearViewerImgLoader;
 import net.preibisch.mvrecon.fiji.spimdata.imgloaders.shear.ShearViewerSetupImgLoader;
+import net.preibisch.mvrecon.fiji.spimdata.masks.MaskDefinition;
+import net.preibisch.mvrecon.fiji.spimdata.masks.MaskTools;
+import net.preibisch.mvrecon.fiji.spimdata.masks.StoredMask;
+import net.preibisch.mvrecon.fiji.spimdata.masks.ViewMasks;
 import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
 import net.preibisch.mvrecon.fiji.spimdata.shear.ShearGeometry;
 import net.preibisch.mvrecon.process.downsampling.DownsampleTools;
@@ -224,6 +229,76 @@ public class ViewUtil
 
 		return what + " is not supported for sheared (stage-scanned) views yet: " + sheared.size() + " of the " + viewIds.size() + " selected views are sheared (e.g. " +
 				Group.pvid( sheared.get( 0 ) ) + ")." + ( why == null ? "" : " " + why ) + " Nothing was computed or written.";
+	}
+
+	/**
+	 * The views among the given ones that have a mask ({@code SpimData2.getViewMasks()}: a stored mask, a box set, or
+	 * both). A pixel of such a view is used only where its mask is valid, wherever masks are supported.
+	 *
+	 * @param data the dataset
+	 * @param viewIds the views to look at
+	 * @return the views with a mask, in the order given
+	 */
+	public static List< ViewId > maskedViews( final SpimData2 data, final Collection< ? extends ViewId > viewIds )
+	{
+		return MaskTools.viewsWithMasks( data, viewIds );
+	}
+
+	/**
+	 * Whether the data of the stored masks of views can be opened ({@code masks.zarr} next to the XML), looked at once
+	 * on the driver before anything is computed: a mask whose data is gone is otherwise noticed by the first task
+	 * that uses it. Only the metadata of the masks is read.
+	 *
+	 * @param data the dataset
+	 * @param viewIds the views a command would process
+	 * @return {@code null} if the stored mask of every view that has one can be opened (or no view has one),
+	 *         otherwise the message
+	 */
+	public static String missingMaskData( final SpimData2 data, final Collection< ? extends ViewId > viewIds )
+	{
+		final ViewMasks masks = data.getViewMasks();
+		final List< StoredMask > checked = new ArrayList<>();
+
+		for ( final ViewId viewId : maskedViews( data, viewIds ) )
+		{
+			final MaskDefinition definition = masks.get( viewId );
+
+			if ( definition == null || !definition.hasStored() || checked.contains( definition.stored() ) )
+				continue;
+
+			checked.add( definition.stored() );
+
+			try
+			{
+				masks.levels( definition.stored() );
+			}
+			catch ( final RuntimeException e )
+			{
+				return "The mask of " + Group.pvid( viewId ) + " cannot be used: " + e.getMessage() + " Nothing was computed or written.";
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * For commands that do not use the masks of views yet (they compute on all pixels of a view): what to say about
+	 * it, so that masks are never ignored silently.
+	 *
+	 * @param data the dataset
+	 * @param viewIds the views the command processes
+	 * @param what what ignores the masks, as the beginning of a sentence, e.g. {@code "Pairwise stitching (stitching)"}
+	 * @return {@code null} if none of the views has a mask, otherwise the message
+	 */
+	public static String masksNotUsed( final SpimData2 data, final Collection< ? extends ViewId > viewIds, final String what )
+	{
+		final List< ViewId > masked = maskedViews( data, viewIds );
+
+		if ( masked.isEmpty() )
+			return null;
+
+		return "WARNING: " + what + " does not use the masks of views yet: " + masked.size() + " of the " + viewIds.size() + " selected views have a mask (e.g. " +
+				Group.pvid( masked.get( 0 ) ) + "), all of their pixels are used.";
 	}
 
 	/**

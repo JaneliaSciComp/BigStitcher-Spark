@@ -18,6 +18,9 @@ import net.preibisch.bigstitcher.spark.util.ViewUtil;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.process.fusion.intensity.Coefficients;
 import net.preibisch.mvrecon.process.fusion.intensity.IntensityCorrection;
+import net.preibisch.mvrecon.process.fusion.intensity.IntensityCorrectionPipeline;
+import net.preibisch.mvrecon.process.fusion.intensity.IntensityCorrectionPipeline.Parameters;
+import net.preibisch.mvrecon.process.fusion.intensity.IntensityThresholds;
 import net.preibisch.mvrecon.process.fusion.intensity.ViewPairCoefficientMatches;
 import net.preibisch.mvrecon.process.fusion.intensity.ViewPairCoefficientMatchesIO;
 import picocli.CommandLine;
@@ -26,13 +29,19 @@ import util.URITools;
 /**
  * Command-line tool that solves globally for per-view intensity correction coefficients. It reads the
  * pairwise {@link ViewPairCoefficientMatches} written by {@link SparkIntensityMatching} for all pairs of
- * the selected views, runs {@link IntensityCorrection#solve} for at most {@code --maxIterations}
+ * the selected views, runs the solve of multiview-reconstruction's {@link IntensityCorrectionPipeline}
+ * ({@link IntensityCorrectionPipeline#solve}) for at most {@code --maxIterations}
  * iterations and writes the resulting per-view {@link Coefficients} into an N5/Zarr/HDF5 container, one
  * dataset per view at {@code <group>/setup<s>/timepoint<t>/<dataset>}. The storage format is guessed
  * from the extension of the output path unless given with {@code -s}; a mismatch between the coefficient
  * grid size stored with the matches and {@code --numCoefficients} is reported on stderr but is not fatal.
- * Sheared (stage-scanned) views are refused for now ({@link ViewUtil#shearedViewsNotSupported}), as
- * {@link SparkIntensityMatching} refuses them: the fusion does not apply coefficients to such views yet.
+ * <p>
+ * If the matches were unbleached ({@code match-intensities --bleachFactor}), the bleach factor and the rule by
+ * which earlier views were counted ({@code --maskedBleaching}) are taken from the record of the matching
+ * ({@code matching-done.txt}) and stored with the coefficients of every view, as multiview-reconstruction stores
+ * them ({@link Coefficients#bleachFactor()}, {@link Coefficients#maskedBleaching()}): the fusion counts again
+ * with them. Sheared (stage-scanned) views need nothing here: their coefficient grid lies over the raw stack,
+ * which the matching and the fusion know.
  */
 public class IntensitySolver extends AbstractSelectableViews {
 
@@ -94,18 +103,14 @@ public class IntensitySolver extends AbstractSelectableViews {
 		if ( views == null || views.isEmpty() )
 			throw new IllegalArgumentException( "No ViewIds found." );
 
-		// sheared (stage-scanned) views: not yet, see match-intensities (remove this refusal together with the one there);
-		// checked before the output container is created
-		final String refused = ViewUtil.shearedViewsNotSupported( spimData, views, "Solving intensity coefficients (solve-intensities)",
-				"Intensity matches of sheared views cannot be computed yet (match-intensities), and the fusion does not apply coefficients to them. Please select only views that are not sheared." );
-
-		if ( refused != null )
-			throw new IllegalArgumentException( refused );
-
 		final N5Writer n5Writer = N5Util.createN5Writer( outPathURI, storageType );
 
 		final int[] coefficientsSize = Import.csvStringToIntArray( numCoefficientsString );
 		final URI matchesURI = URITools.toURI( matchesPathURIString );
+
+		// what the matches were computed with (written by match-intensities when it is done): the bleach factor and the
+		// bleaching rule belong to the coefficients, fusion counts the earlier views again with them
+		final Parameters p = parameters( coefficientsSize, IntensityThresholds.readDone( matchesURI ) );
 
 		final ViewPairCoefficientMatchesIO matchesIO = new ViewPairCoefficientMatchesIO( matchesURI );
 		final int[] matchesCoefficientsSize = matchesIO.readCoefficientsSize();
@@ -130,13 +135,53 @@ public class IntensitySolver extends AbstractSelectableViews {
 		System.out.println( "\nConnected pairs: " + pairwiseMatches.size() );
 		System.out.println( "Running solve... " );
 
-		final Map< ViewId, Coefficients > coefficients = IntensityCorrection.solve( coefficientsSize, pairwiseMatches, maxIterations );
+		// a fixed threshold (no per-view thresholds, no background levels)
+		final Map< ViewId, Coefficients > coefficients = IntensityCorrectionPipeline.solve( pairwiseMatches, null, null, p );
 
 		IntensityCorrection.writeCoefficients( n5Writer, outputGroup, outputDataset, coefficients );
 
 		System.out.println( "Done.");
 
 		return null;
+	}
+
+	/**
+	 * The options of this command and the record of the matching as the parameters of multiview-reconstruction's
+	 * {@link IntensityCorrectionPipeline} (the part of them that the solve reads): the regularized affine model of
+	 * the pipeline's defaults, which this command always solved with, and the bleach factor and bleaching rule of
+	 * the matching, which the solve stores with the coefficients.
+	 *
+	 * @param coefficientsSize the number of coefficient regions per dimension
+	 * @param matchingDone the record of the matching ({@code IntensityThresholds.readDone}), {@code null} if the
+	 *            matches have none: they were written before match-intensities recorded its parameters (and then
+	 *            without a bleach factor), or match-intensities did not finish
+	 * @return the parameters of the solve
+	 */
+	Parameters parameters( final int[] coefficientsSize, final String matchingDone )
+	{
+		final Parameters p = new Parameters();
+
+		p.numCoefficients = coefficientsSize;
+		p.solverIterations = maxIterations;
+
+		if ( matchingDone == null )
+		{
+			System.out.println( "The matches have no record of their parameters (matching-done.txt): they were written by an earlier version of match-intensities, or match-intensities did not finish. "
+					+ "Solving the matches that are there, without a bleach factor." );
+		}
+		else
+		{
+			System.out.println( "Matches were computed with: " + matchingDone );
+
+			p.bleachFactor = Parameters.bleachFactor( matchingDone );
+			p.maskedBleaching = Parameters.maskedBleaching( matchingDone );
+
+			if ( p.bleachFactor > 0 )
+				System.out.println( "Matches were unbleached with factor " + p.bleachFactor + " (" + ( p.maskedBleaching ? "earlier views counted where they are valid: masks count" : "earlier views counted by their footprints" ) +
+						"), storing both with the coefficients." );
+		}
+
+		return p;
 	}
 
 	public static void main(final String... args)

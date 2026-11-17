@@ -80,6 +80,7 @@ import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointFilter.Ax
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointFilter.Limit;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointsN5;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPointsZarr;
+import net.preibisch.mvrecon.fiji.spimdata.masks.ViewMasks;
 import net.preibisch.mvrecon.process.downsampling.DownsampleTools;
 import net.preibisch.mvrecon.process.interestpointdetection.InterestPointTools;
 import net.preibisch.mvrecon.process.interestpointdetection.OverlappingRegions;
@@ -117,7 +118,10 @@ import util.URITools;
  * is its canvas, the raw stack padded with zeros: the Gaussians are computed from the pixels of the raw stack only, no
  * detection lies next to the padding, the noise floor is estimated inside the raw stack, blocks without a valid pixel
  * get no task, and the share of a region in {@code --maxSpots} ({@code --maxSpotsPerOverlap}) is the number of its
- * valid pixels.
+ * valid pixels. A view that has a mask (the dataset's {@code ViewMasks}: a stored mask in {@code masks.zarr} next to the
+ * XML, a box set, or both) is valid only inside its mask, and inside its footprint if it is sheared as well: what is
+ * said above about the padding holds for the pixels a mask excludes ({@code ValidRegion.of( view, opened, masks )}, as
+ * the drivers). The tasks load the dataset from its XML and find the masks with it.
  */
 public class SparkInterestPointDetection extends AbstractSelectableViews implements Callable<Void>, Serializable
 {
@@ -257,7 +261,20 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 			if ( refused != null )
 				throw new IllegalArgumentException( refused );
+
+			// ... and for a view with a mask from pixels its mask excludes
+			final List< ViewId > masked = ViewUtil.maskedViews( dataGlobal, viewIdsGlobal );
+
+			if ( !masked.isEmpty() )
+				throw new IllegalArgumentException( "--medianFilter is not supported for views with masks yet: " + masked.size() + " of the " + viewIdsGlobal.size() + " selected views have a mask (e.g. " + Group.pvid( masked.get( 0 ) ) +
+						"). The median-filtered background would be computed from pixels that the masks exclude. Please run without --medianFilter, or select only views without a mask. Nothing was computed or written." );
 		}
+
+		// views with masks: the data of their stored masks has to be there (every task looks for it next to the XML)
+		final String missingMasks = ViewUtil.missingMaskData( dataGlobal, viewIdsGlobal );
+
+		if ( missingMasks != null )
+			throw new IllegalArgumentException( missingMasks );
 
 		// Global variables that need to be serialized for Spark as each job needs access to them
 		final int[] blockSize = Import.csvStringToIntArray(blockSizeString);
@@ -353,7 +370,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 		final HashMap< ViewId, long[] > downsampledDimensions = new HashMap<>();
 
 		// the valid region of the opened image of every view that has one that is not the whole image (a sheared view, whose
-		// image is padded with zeros); views without an entry are processed as always
+		// image is padded with zeros; a view with a mask); views without an entry are processed as always
 		final HashMap< ViewId, ValidRegion > validRegions = new HashMap<>();
 
 		// assemble all pairs for parallelization with Spark: (view, partner) when only the overlapping regions are processed
@@ -442,12 +459,12 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 					if ( !validRegions.containsKey( md._1() ) )
 					{
-						final ValidRegion valid = md._4().validRegion( dataGlobal.getSequenceDescription().getViewSetups().get( md._1().getViewSetupId() ) );
+						final ValidRegion valid = md._4().validRegion( dataGlobal.getSequenceDescription().getViewSetups().get( md._1().getViewSetupId() ), dataGlobal.getViewMasks(), md._1() );
 
 						if ( !valid.isEverything() )
 						{
 							validRegions.put( md._1(), valid );
-							System.out.println( Group.pvid( md._1() ) + " is detected inside its valid region only (a sheared view: the footprint of the raw stack in the image)" );
+							System.out.println( Group.pvid( md._1() ) + " is detected inside its valid region only (" + ValidRegion.describe( dataGlobal.getSequenceDescription().getViewDescription( md._1() ), dataGlobal.getViewMasks() ) + ")" );
 						}
 					}
 				}));
@@ -472,7 +489,8 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 		long maxIntervalSize = 0;
 
 		// the size of every region in pixels (--maxSpotsPerOverlap shares --maxSpots by it): of a view with a valid region
-		// (a sheared view) the valid pixels of the region, the padding of its image does not count
+		// (a sheared view, a view with a mask) the valid pixels of the region, the padding of its image and the pixels its
+		// mask excludes do not count
 		final ArrayList< Long > regionSizes = new ArrayList<>();
 
 		if ( overlappingOnly )
@@ -508,7 +526,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 			final long numDroppedBefore = numDropped[ 0 ];
 
 			grid.forEach( gridEntry -> {
-				// a detection needs a valid pixel: a block that lies in the padding of the image of a sheared view has none
+				// a detection needs a valid pixel: a block that lies in the padding of the image of a sheared view, or where the mask of the view excludes everything, has none
 				if ( valid != null && valid.validity( blockInterval( intervalOffset, gridEntry ) ) == Validity.ALL_INVALID )
 				{
 					++numDropped[ 0 ];
@@ -539,11 +557,17 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 			});
 
 			if ( valid != null )
-				System.out.println( Group.pvid(pair.getA()) + ": " + ( numDropped[ 0 ] - numDroppedBefore ) + " of the " + grid.size() + " blocks of " + Util.printInterval( pair.getB() ) + " hold no valid pixel (they lie outside the raw stack of the sheared view) and are not processed." );
+				System.out.println( Group.pvid(pair.getA()) + ": " + ( numDropped[ 0 ] - numDroppedBefore ) + " of the " + grid.size() + " blocks of " + Util.printInterval( pair.getB() ) + " hold no valid pixel (" +
+						( !dataGlobal.getViewMasks().hasMask( pair.getA() ) ? "they lie outside the raw stack of the sheared view" :
+							ViewUtil.shearedViews( dataGlobal, Collections.singletonList( pair.getA() ) ).isEmpty() ? "they lie outside the mask of the view" : "they lie outside the raw stack of the sheared view or outside its mask" ) + ") and are not processed." );
 		}
 
+		// of the views with a valid region, those that have it (also) from a mask
+		final long numMasked = validRegions.keySet().stream().filter( v -> dataGlobal.getViewMasks().hasMask( v ) ).count();
+
 		System.out.println( "Total number of jobs for interest point detection: " + sparkProcess.size() +
-				( validRegions.isEmpty() ? "" : " (" + numDropped[ 0 ] + " blocks without a valid pixel dropped, in the padding of the images of " + validRegions.size() + " sheared view(s))" ) );
+				( validRegions.isEmpty() ? "" : " (" + numDropped[ 0 ] + " blocks without a valid pixel dropped, " +
+						( numMasked == 0 ? "in the padding of the images of " + validRegions.size() + " sheared view(s))" : "outside the valid regions of " + validRegions.size() + " view(s), " + numMasked + " of them with a mask)" ) ) );
 
 		if ( sparkProcess.size() == 0 )
 		{
@@ -601,8 +625,8 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 			final Pair<RandomAccessibleInterval, AffineTransform3D> input = new ValuePair<>( opened.img, opened.mipmapTransform );
 
-			// where the pixels of the opened image may be used: everything (no mask) unless the view is sheared (must match DoG.java and ScaleSpace.java)
-			final ValidRegion valid = ValidRegion.of( vd, opened );
+			// where the pixels of the opened image may be used: everything (no mask) unless the view is sheared or has a mask (must match DoG.java and ScaleSpace.java)
+			final ValidRegion valid = ValidRegion.of( vd, opened, data.getViewMasks() );
 			final RandomAccessible mask = ValidRegion.detectionMask( valid );
 
 			System.out.println( "Processing " + Group.pvid(viewId) + ", " + Util.printInterval( processInterval ) + " of full interval " + Util.printInterval( input.getA() ) );
@@ -1096,9 +1120,9 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 			final DownsampleTools.Opened opened = openAndDownsample( data.getSequenceDescription().getImgLoader(), vd, downsampling, true );
 			final Pair<RandomAccessibleInterval, AffineTransform3D> input = new ValuePair<>( opened.img, opened.mipmapTransform );
 
-			// where the pixels of the opened image may be used: everything (no mask) unless the view is sheared; the floor of
-			// such a view is estimated inside its valid region (as NoiseFloor.estimate for views does)
-			final ValidRegion valid = ValidRegion.of( vd, opened );
+			// where the pixels of the opened image may be used: everything (no mask) unless the view is sheared or has a mask;
+			// the floor of such a view is estimated inside its valid region (as NoiseFloor.estimate for views does)
+			final ValidRegion valid = ValidRegion.of( vd, opened, data.getViewMasks() );
 			final ExecutorService service = Threads.createFixedExecutorService( 1 );
 
 			try
@@ -1173,9 +1197,9 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 	/**
 	 * How a view was opened for the detection: {@code DownsampleTools.Opened} without the image, which a metadata task
-	 * sends to the driver. It is all that the valid region of the opened image is computed from, so the driver can
-	 * plan with the valid region of every view (which blocks hold valid pixels, how many a region has) without
-	 * opening an image itself.
+	 * sends to the driver. With the masks of the dataset it is all that the valid region of the opened image is
+	 * computed from, so the driver can plan with the valid region of every view (which blocks hold valid pixels, how
+	 * many a region has) without opening an image itself (of a stored mask it reads what the blocks need).
 	 */
 	protected static class OpenedView implements Serializable
 	{
@@ -1210,10 +1234,21 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 		/**
 		 * @param setup the view setup of the view (its shear)
-		 * @return the valid region of the opened image of the view ({@code ValidRegion.of}; the image itself is not
-		 *         needed for it, an image without data of the same interval stands in)
+		 * @return the valid region of the opened image of a view without a mask: its footprint
 		 */
 		ValidRegion validRegion( final BasicViewSetup setup )
+		{
+			return validRegion( setup, null, null );
+		}
+
+		/**
+		 * @param setup the view setup of the view (its shear)
+		 * @param masks the masks of the dataset ({@code SpimData2.getViewMasks()})
+		 * @param viewId the view (masks are assigned per view)
+		 * @return the valid region of the opened image of the view ({@code ValidRegion.of}: its footprint and its
+		 *         mask; the image itself is not needed for it, an image without data of the same interval stands in)
+		 */
+		ValidRegion validRegion( final BasicViewSetup setup, final ViewMasks masks, final ViewId viewId )
 		{
 			return ValidRegion.of( setup, new DownsampleTools.Opened(
 					ConstantUtils.constantRandomAccessibleInterval( new UnsignedByteType(), new FinalInterval( min, max ) ),
@@ -1221,7 +1256,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 					level,
 					levelFactors,
 					levelSize,
-					halvings ) );
+					halvings ), masks, viewId );
 		}
 	}
 
@@ -1249,7 +1284,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 	/**
 	 * The size of a region of an opened image in pixels, by which regions share {@code --maxSpots}
 	 * ({@code --maxSpotsPerOverlap}): the number of its pixels, for a view with a valid region (a sheared view, whose
-	 * image is padded with zeros) the number of its valid pixels.
+	 * image is padded with zeros; a view with a mask) the number of its valid pixels.
 	 *
 	 * @param valid the valid region of the opened image, {@code null} if the whole image is valid
 	 * @param region the region
