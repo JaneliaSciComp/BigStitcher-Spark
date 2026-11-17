@@ -44,12 +44,16 @@ import net.imglib2.util.Util;
 import net.imglib2.view.Views;
 import net.preibisch.bigstitcher.spark.util.ViewUtil;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
+import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
 
 /**
  * Renders the coverage mask of one fusion grid block: every output pixel of the block is mapped
  * back into each overlapping view through the inverse of its registration and marked if it falls
- * inside the (optionally offset) image bounds of at least one view. Backs the {@code --masks} mode
- * of {@code SparkFusion}, which writes these masks instead of fused intensities.
+ * inside the (optionally offset) extent of at least one view ({@link ViewExtent}): the image box of an
+ * ordinary view, the footprint of a sheared (stage-scanned) one, i.e. its raw stack where the image
+ * loader places it and not the zero-padded canvas. Backs the {@code --coverageMasks} mode of
+ * {@code SparkFusion} ({@code --masks} until 2026-11-17), which writes these masks instead of fused
+ * intensities. These are not the per-view input masks of a dataset.
  */
 public class GenerateComputeBlockMasks
 {
@@ -70,7 +74,7 @@ public class GenerateComputeBlockMasks
 	/**
 	 * Creates a mask generator for the given views and output bounding box.
 	 *
-	 * @param dataLocal the dataset, used to look up the image dimensions of each view
+	 * @param dataLocal the dataset, used to look up the extent of each view
 	 * @param registrations transform of each view into the output (world) coordinate system
 	 * @param overlappingViews the views whose footprint is painted into the mask
 	 * @param minBB min of the fused bounding box in output pixels; grid block offsets are relative to it
@@ -80,7 +84,8 @@ public class GenerateComputeBlockMasks
 	 *            {@link UnsignedShortType} mask (0/65535); if both are {@code false} a {@link FloatType}
 	 *            mask (0/1) is returned
 	 * @param maskOffset per-dimension amount, in raw (non-isotropic) input pixels of a view, by which
-	 *            the view bounds are grown (positive) or shrunk (negative) before testing
+	 *            the bounds of the view's extent (its image box, the raw stack of a sheared view) are
+	 *            grown (positive) or shrunk (negative) before testing
 	 */
 	public GenerateComputeBlockMasks(
 			final SpimData2 dataLocal,
@@ -152,7 +157,11 @@ public class GenerateComputeBlockMasks
 			final Cursor<UnsignedByteType> c = block.localizingCursor();
 			final double[] l = new double[ 3 ];
 
-			final Interval dim = new FinalInterval( ViewUtil.getDimensions( data, viewId ) );
+			// where the view has data: its image box, for a sheared view the raw stack and the mapping of the view's
+			// pixels (the canvas) into it; never the canvas box
+			final ViewExtent extent = ViewUtil.getExtent( data, viewId );
+			final Interval dim = extent.box();
+			final AffineTransform3D viewToBox = extent.isImageBox() ? null : extent.viewToBox();
 			final AffineTransform3D model = registrations.get( viewId );
 
 			final double[] min = new double[ 3 ];
@@ -170,6 +179,9 @@ A:			while ( c.hasNext() )
 
 				c.localize(l);
 				model.applyInverse(l, l);
+
+				if ( viewToBox != null )
+					viewToBox.apply(l, l);
 
 				for ( int d = 0; d < 3; ++d )
 					if ( l[ d ] < min[ d ] || l[ d ] > max[ d ] )

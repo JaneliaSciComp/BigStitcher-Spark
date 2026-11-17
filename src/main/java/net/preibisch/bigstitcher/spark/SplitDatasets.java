@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.apache.spark.SparkConf;
 import org.apache.spark.api.java.JavaRDD;
@@ -58,6 +59,7 @@ import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPointLists
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPoints;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.VirtualFilteredInterestPoints;
 import net.preibisch.mvrecon.fiji.spimdata.pointspreadfunctions.PointSpreadFunctions;
+import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
 import net.preibisch.mvrecon.fiji.spimdata.stitchingresults.StitchingResults;
 import net.preibisch.mvrecon.process.splitting.ConsensusSetCriterion;
 import net.preibisch.mvrecon.process.splitting.CrossViewCorrespondenceCriterion;
@@ -78,7 +80,8 @@ import util.URITools;
  * oct-tree ({@code --splitMethod octtree}), and writes a new XML ({@code --xmlout}) whose image loader
  * reads the sub-volumes from the original data. The split intervals, the interest points of the new
  * views and their correspondences are computed as Spark tasks; optionally fake corresponding interest
- * points are added to the overlaps of the split views ({@code --fakeInterestPoints}).
+ * points are added to the overlaps of the split views ({@code --fakeInterestPoints}). Datasets with
+ * sheared (stage-scanned) view setups are refused: splitting sheared views is not supported yet.
  */
 public class SplitDatasets extends AbstractBasic
 {
@@ -173,6 +176,15 @@ public class SplitDatasets extends AbstractBasic
 
 		if ( dataGlobal == null )
 			throw new IllegalArgumentException( "Couldn't load SpimData XML project." );
+
+		// sheared (stage-scanned) views cannot be split yet (a split view would have to know its place in the sheared
+		// canvas, and most of a tile of the canvas is padding); refuse before anything is computed or written
+		final List< Integer > shearedSetups =
+				dataGlobal.getSequenceDescription().getViewSetupsOrdered().stream().filter( vs -> Shear.of( vs ) != null ).map( vs -> vs.getId() ).collect( Collectors.toList() );
+
+		if ( !shearedSetups.isEmpty() )
+			throw new IllegalArgumentException( "Splitting sheared views is not supported yet: " + shearedSetups.size() + " of the " + dataGlobal.getSequenceDescription().getViewSetupsOrdered().size() +
+					" view setups of this dataset are sheared (stage-scanned), e.g. view setup " + shearedSetups.get( 0 ) + ". Nothing was written." );
 
 		final URI xmlOutURI = xmlOutURIString != null ? URITools.toURI( xmlOutURIString ) : defaultSplitXmlOut( xmlURI );
 		System.out.println( "xmlout: " + xmlOutURI );

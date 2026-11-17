@@ -50,6 +50,8 @@ import net.imglib2.util.LinAlgHelpers;
 import net.imglib2.util.Util;
 import net.imglib2.view.IntervalView;
 import net.imglib2.view.MixedTransformView;
+import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
+import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.overlap.ParallelepipedOverlap;
 import util.Grid;
 
 /**
@@ -134,7 +136,10 @@ public class ViewUtil
 	}
 
 	/**
-	 * Returns the image size of a view as recorded in its {@code ViewSetup} (no image data is loaded).
+	 * Returns the image size of a view as recorded in its {@code ViewSetup} (no image data is loaded). For a
+	 * sheared (stage-scanned) view this is the canvas, the raw stack with every plane shifted by whole pixels and
+	 * padded with zeros to a box; where the view has data is its extent, {@link #getExtent(SpimData, ViewId)}, which
+	 * is what planning code has to ask for.
 	 *
 	 * @param data the dataset
 	 * @param viewId the view whose dimensions to look up
@@ -152,6 +157,26 @@ public class ViewUtil
 		}
 		return setupImgLoader.getImageSize(viewId.getTimePointId() );
 		*/
+	}
+
+	/**
+	 * Returns the extent of a view, i.e. where it has data ({@link ViewExtent}): the image box of an ordinary view,
+	 * the footprint of a sheared (stage-scanned) one (its raw stack, placed in the canvas by the whole pixels each
+	 * plane is shifted by), never the canvas box. Read from the view's {@code ViewSetup}, no image data is loaded.
+	 *
+	 * @param data the dataset
+	 * @param viewId the view whose extent to look up
+	 * @return the extent of the view
+	 * @throws IllegalArgumentException if the view setup has neither a size nor a shear
+	 */
+	public static ViewExtent getExtent( final SpimData data, final ViewId viewId ) throws IllegalArgumentException
+	{
+		final ViewExtent extent = ViewExtent.of( data.getSequenceDescription().getViewDescription( viewId ).getViewSetup() );
+
+		if ( extent == null )
+			throw new IllegalArgumentException( "the view setup of " + viewIdToString( viewId ) + " has no image size in " + data );
+
+		return extent;
 	}
 
 	/**
@@ -193,19 +218,49 @@ public class ViewUtil
 
 	/**
 	 * Get the estimated bounding box of the specified view in world coordinates.
-	 * This transforms the image dimensions for {@code viewId} with the given
+	 * This transforms the extent of {@code viewId} ({@link #getExtent(SpimData, ViewId)}: the image box,
+	 * for a sheared view its footprint and not the canvas box) with the given
 	 * transformation {@code t} and takes the smallest containing integer interval.
 	 *
-	 * @param data the dataset (used to look up the image dimensions of {@code viewId})
+	 * @param data the dataset (used to look up the extent of {@code viewId})
 	 * @param viewId the view whose bounding box to estimate
 	 * @param t the transformation from image to world coordinates applied to the view
-	 * @return the smallest integer interval containing the transformed image bounds
+	 * @return the smallest integer interval containing the transformed bounds of the view's extent
 	 */
 	public static Interval getTransformedBoundingBox( final SpimData data, final ViewId viewId, final AffineTransform3D t ) throws IllegalArgumentException
 	{
-		final Dimensions dim = getDimensions( data, viewId );
+		return Intervals.smallestContainingInterval( getExtent( data, viewId ).boundingBox( t ) );
+	}
 
-		return Intervals.smallestContainingInterval( t.estimateBounds( new FinalInterval( dim ) ) );
+	/**
+	 * Whether the extent of a view reaches an interval in world coordinates, for a view whose bounding box
+	 * ({@link #getTransformedBoundingBox(SpimData, ViewId, AffineTransform3D)}) does. The extent of a sheared
+	 * (stage-scanned) view is a slanted part of its image (the footprint of its raw stack in the zero-padded
+	 * canvas), so its bounding box can reach an interval that only the padding reaches: for such a view the
+	 * footprint and the interval are tested exactly ({@link ParallelepipedOverlap#intersects(double[][], double[][])}).
+	 * The extent of every other view fills its image box, for which the bounding box decides (as always).
+	 *
+	 * @param data the dataset (used to look up the extent of {@code viewId})
+	 * @param viewId the view
+	 * @param t the transformation from image to world coordinates applied to the view
+	 * @param interval the interval in world coordinates
+	 * @return {@code false} if the view is sheared and its footprint does not reach {@code interval}, otherwise {@code true}
+	 */
+	public static boolean extentOverlaps( final SpimData data, final ViewId viewId, final AffineTransform3D t, final Interval interval ) throws IllegalArgumentException
+	{
+		final ViewExtent extent = getExtent( data, viewId );
+
+		if ( extent.isImageBox() || interval.numDimensions() < 3 )
+			return true;
+
+		// the 8 corners of the interval in the order of ParallelepipedOverlap (bit 0 of the index = x, bit 1 = y, bit 2 = z)
+		final double[][] corners = new double[ 8 ][ 3 ];
+
+		for ( int i = 0; i < 8; ++i )
+			for ( int d = 0; d < 3; ++d )
+				corners[ i ][ d ] = ( ( i >> d ) & 1 ) == 0 ? interval.min( d ) : interval.max( d );
+
+		return ParallelepipedOverlap.intersects( extent.corners( t ), corners );
 	}
 
 	/**

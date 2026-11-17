@@ -557,6 +557,12 @@
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
                                     <resource>META-INF/json/mpicbg.spim.data.generic.sequence.ImgLoaderIo</resource>
                                 </transformer>
+                                <!-- The registry of view setup attributes exists in spim_data's jar (channel, angle, illumination, tile)
+                                     and in multiview-reconstruction's jar (shear). With first-wins merging one copy is lost: either the
+                                     shear of stage-scanned stacks cannot be read, or every view becomes channel/angle/illumination/tile 0. -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
+                                    <resource>META-INF/json/mpicbg.spim.data.generic.base.ViewSetupAttributeIo</resource>
+                                </transformer>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.AppendingTransformer">
                                     <resource>META-INF/json/org.janelia.saalfeldlab.n5.Compression$CompressionType</resource>
                                 </transformer>

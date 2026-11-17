@@ -58,6 +58,7 @@ import net.preibisch.mvrecon.fiji.plugin.interestpointregistration.global.Global
 import net.preibisch.mvrecon.fiji.plugin.interestpointregistration.parameters.AdvancedRegistrationParameters;
 import net.preibisch.mvrecon.fiji.plugin.interestpointregistration.parameters.BasicRegistrationParameters.RegistrationType;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
+import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
 import net.preibisch.mvrecon.fiji.spimdata.XmlIoSpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.CorrespondingInterestPoints;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.InterestPoints;
@@ -408,8 +409,10 @@ public class Solver extends AbstractRegistration
 					continue;
 				}
 
+				// from the corners of the extent of the reference view: its image box, for a sheared view the first
+				// plane of its raw stack where the image loader places it, never the corners of its canvas
 				final AffineTransform3D mapBack = TransformationTools.computeMapBackModel(
-						dataGlobal.getSequenceDescription().getViewDescription( ref ).getViewSetup().getSize(),
+						ViewExtent.of( dataGlobal.getSequenceDescription().getViewDescription( ref ).getViewSetup() ),
 						dataGlobal.getViewRegistrations().getViewRegistration( ref ).getModel(),
 						(AbstractModel< ? >)refTile.getModel(),
 						mapBackModel.copy() );

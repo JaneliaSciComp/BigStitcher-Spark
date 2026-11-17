@@ -125,7 +125,8 @@ import util.URITools;
  * transforming each contributing view either affinely ({@link FusionMethod#AFFINE}) or with a
  * thin-plate-spline ({@link FusionMethod#THIN_PLATE_SPLINE}, using cached displacement fields).
  * Optionally applies intensity-correction coefficients, prefetches the required input blocks per
- * job, or writes coverage masks instead of fused intensities ({@code --masks}).
+ * job, or writes coverage masks instead of fused intensities ({@code --coverageMasks}: where the
+ * views have data; until 2026-11-17 {@code --masks}, a name that is kept free for per-view input masks).
  */
 public class SparkFusion extends AbstractInfrastructure implements Callable<Void>, Serializable
 {
@@ -147,11 +148,11 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 	@Option(names = "--blockScale", description = "how many blocks to use for a single processing step, e.g. 4,4,1 means for blockSize a 128,128,64 that each spark thread writes 512,512,64 (default: 4,4,1; NOT compatible with sharded containers)")
 	private String blockScaleString = null;
 
-	@Option(names = { "--masks" }, description = "save only the masks (this will not fuse the images, currently only works for FusionMethod.AFFINE)")
-	private boolean masks = false;
+	@Option(names = { "--coverageMasks" }, description = "save only the coverage masks: the maximum value where at least one of the views has data (inside its image, for a sheared view inside its raw stack and not in the padding around it) and 0 elsewhere; this will not fuse the images, currently only works for FusionMethod.AFFINE. This option was called --masks until 2026-11-17; that name no longer exists (there is no alias), it is reserved for per-view input masks")
+	private boolean coverageMasks = false;
 
-	@Option(names = "--maskOffset", description = "allows to make masks larger (+, the mask will include some background) or smaller (-, some fused content will be cut off), warning: in the non-isotropic coordinate space of the raw input images (default: 0.0,0.0,0.0)")
-	private String maskOffset = "0.0,0.0,0.0";
+	@Option(names = "--coverageMaskOffset", description = "allows to make the coverage masks larger (+, the mask will include some background) or smaller (-, some fused content will be cut off), warning: in the non-isotropic coordinate space of the raw input images (default: 0.0,0.0,0.0). This option was called --maskOffset until 2026-11-17 (there is no alias)")
+	private String coverageMaskOffset = "0.0,0.0,0.0";
 
 	@Option(names = {"-f", "--fusion"}, description = "Strategy for merging overlapping views during fusion, supported: AVG, AVG_BLEND, "/*AVG_CONTENT, AVG_BLEND_CONTENT*/+", MAX_INTENSITY, LOWEST_VIEWID_WINS, HIGHEST_VIEWID_WINS, CLOSEST_PIXEL_WINS (default: AVG_BLEND)")
 	private FusionType fusionType = FusionType.AVG_BLEND;
@@ -352,10 +353,10 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 				return null;
 			}
 
-			if ( masks )
+			if ( coverageMasks )
 			{
-				// TODO: support masks for THIN_PLATE_SPLINE
-				System.out.println( "FusionMethod.THIN_PLATE_SPLINE: masks not yet supported." );
+				// TODO: support coverage masks for THIN_PLATE_SPLINE
+				System.out.println( "FusionMethod.THIN_PLATE_SPLINE: coverage masks not yet supported." );
 				return null;
 			}
 
@@ -470,7 +471,7 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 				blockScaleString = "4,4,1";
 		}
 
-		final double[] maskOff = Import.csvStringToDoubleArray(maskOffset);
+		final double[] maskOff = Import.csvStringToDoubleArray(coverageMaskOffset);
 
 		final ArrayList< ViewId > viewIdsGlobal;
 
@@ -641,8 +642,8 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 						viewIds.add( new ViewId( viewId.getTimePointId(), viewId.getViewSetupId() ) );
 				});
 
-				if ( masks )
-					System.out.println( "Creating masks for " + viewIds.size() + " views of this 3D volume ... " );
+				if ( coverageMasks )
+					System.out.println( "Creating coverage masks for " + viewIds.size() + " views of this 3D volume ... " );
 				else
 					System.out.println( "Fusing " + viewIds.size() + " views for this 3D volume ... " );
 
@@ -783,9 +784,9 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 						final BlockSupplier blockSupplier;
 						final FinalInterval interval = new FinalInterval( bbMin, bbMax );
 
-						if ( masks )
+						if ( coverageMasks )
 						{
-							System.out.println( "Creating masks for block: offset=" + Util.printCoordinates( gridBlock[0] ) + ", dimension=" + Util.printCoordinates( gridBlock[1] ) );
+							System.out.println( "Creating coverage masks for block: offset=" + Util.printCoordinates( gridBlock[0] ) + ", dimension=" + Util.printCoordinates( gridBlock[1] ) );
 
 							blockSupplier = BlockSupplier.of( Views.zeroMin(
 									new GenerateComputeBlockMasks(

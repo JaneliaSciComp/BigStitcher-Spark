@@ -49,6 +49,7 @@ import bdv.viewer.render.RenderTarget;
 import bdv.viewer.render.awt.BufferedImageRenderResult;
 import mpicbg.spim.data.generic.AbstractSpimData;
 import mpicbg.spim.data.generic.sequence.BasicViewSetup;
+import mpicbg.spim.data.registration.ViewRegistration;
 import mpicbg.spim.data.sequence.VoxelDimensions;
 import net.imglib2.Cursor;
 import net.imglib2.Interval;
@@ -62,6 +63,7 @@ import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.type.numeric.ARGBType;
 import net.imglib2.type.numeric.RealType;
 import net.imglib2.view.Views;
+import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
 
 /**
  * Renders what BigDataViewer would show for a SpimData without any window: the view setups become sources exactly
@@ -165,7 +167,9 @@ public class HeadlessBdvRenderer implements AutoCloseable
 	/**
 	 * Display range from the percentiles of a source at a timepoint, sampled with at most {@code maxSamples} voxels
 	 * of the coarsest resolution level (of the whole image, or of the part inside {@code globalBox} at the coarsest
-	 * level that still holds {@link #MIN_RANGE_SAMPLES} voxels of it).
+	 * level that still holds {@link #MIN_RANGE_SAMPLES} voxels of it). The image of a sheared (stage-scanned) view is
+	 * its canvas, the raw stack padded with zeros: only the voxels inside the extent of the view ({@link ViewExtent},
+	 * the footprint of the raw stack) are sampled, the padding is no data.
 	 *
 	 * @param globalBox the region in global coordinates, or null for the whole image
 	 * @return [min, max], or null if the source is absent at the timepoint, not a real-valued type, or misses the box
@@ -177,6 +181,7 @@ public class HeadlessBdvRenderer implements AutoCloseable
 			return null;
 
 		IterableInterval< ? extends RealType< ? > > ii = null;
+		int sampledLevel = 0;
 		for ( int level = src.getNumMipmapLevels() - 1; level >= 0 && ii == null; --level )
 		{
 			@SuppressWarnings( "unchecked" )
@@ -191,19 +196,49 @@ public class HeadlessBdvRenderer implements AutoCloseable
 					return null;
 			}
 			if ( Intervals.numElements( region ) >= MIN_RANGE_SAMPLES || level == 0 )
+			{
 				ii = Views.iterable( Views.interval( rai, region ) );
+				sampledLevel = level;
+			}
 		}
 		final long n = ii.size();
 		if ( n == 0 )
 			return null;
 		final long stride = Math.max( 1, n / Math.max( 1, maxSamples ) );
-		final int m = (int) ( n / stride );
-		final float[] v = new float[ m ];
-		final Cursor< ? extends RealType< ? > > c = ii.cursor();
-		for ( int i = 0; i < m; ++i )
+		int m = (int) ( n / stride );
+		float[] v = new float[ m ];
+
+		// a sheared view: the pixels of the sampled level in the pixel coordinates of the view (its level-0 canvas),
+		// where the extent of the view says which of them are data
+		final ViewExtent shearedExtent = shearedExtent( setupId );
+
+		if ( shearedExtent == null )
 		{
-			c.jumpFwd( stride );
-			v[ i ] = c.get().getRealFloat();
+			final Cursor< ? extends RealType< ? > > c = ii.cursor();
+			for ( int i = 0; i < m; ++i )
+			{
+				c.jumpFwd( stride );
+				v[ i ] = c.get().getRealFloat();
+			}
+		}
+		else
+		{
+			final AffineTransform3D levelToView = levelToView( src, setupId, timepointIndex, sampledLevel );
+			final Cursor< ? extends RealType< ? > > c = ii.localizingCursor();
+			final double[] position = new double[ 3 ];
+			int inside = 0;
+			for ( int i = 0; i < m; ++i )
+			{
+				c.jumpFwd( stride );
+				c.localize( position );
+				levelToView.apply( position, position );
+				if ( shearedExtent.contains( position ) )
+					v[ inside++ ] = c.get().getRealFloat();
+			}
+			if ( inside == 0 )
+				return null;
+			m = inside;
+			v = Arrays.copyOf( v, m );
 		}
 		Arrays.sort( v );
 		double min = v[ (int) Math.floor( lowerPercentile * ( m - 1 ) ) ];
@@ -216,6 +251,28 @@ public class HeadlessBdvRenderer implements AutoCloseable
 		if ( max <= min )
 			max = min + 1;
 		return new double[] { min, max };
+	}
+
+	/** the extent of a sheared (stage-scanned) view setup, whose image has padding around its data; null for every other view setup */
+	private ViewExtent shearedExtent( final int setupId )
+	{
+		final ViewExtent extent = ViewExtent.of( data.getSequenceDescription().getViewSetups().get( setupId ) );
+
+		return extent == null || extent.isImageBox() ? null : extent;
+	}
+
+	/** maps the pixels of a resolution level of a source to the pixel coordinates of its view (full resolution): the source transform without the registration of the view */
+	private AffineTransform3D levelToView( final Source< ? > src, final int setupId, final int timepointIndex, final int level )
+	{
+		final int timepointId = data.getSequenceDescription().getTimePoints().getTimePointsOrdered().get( timepointIndex ).getId();
+		final ViewRegistration registration = data.getViewRegistrations().getViewRegistration( timepointId, setupId );
+		registration.updateModel();
+
+		final AffineTransform3D levelToView = new AffineTransform3D();
+		src.getSourceTransform( timepointIndex, level, levelToView );
+		levelToView.preConcatenate( registration.getModel().inverse() );
+
+		return levelToView;
 	}
 
 	/** {@link #estimateDisplayRange(int, int, double, double, long, RealInterval)} over the whole image */

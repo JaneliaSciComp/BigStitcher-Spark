@@ -31,12 +31,15 @@ import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import mpicbg.spim.data.generic.sequence.BasicViewSetup;
 import mpicbg.spim.data.registration.ViewRegistration;
 import mpicbg.spim.data.registration.ViewTransform;
 import mpicbg.spim.data.sequence.ViewId;
 import net.preibisch.bigstitcher.spark.abstractcmdline.AbstractSelectableViews;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.XmlIoSpimData2;
+import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
+import net.preibisch.mvrecon.fiji.spimdata.shear.ViewCalibration;
 import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.grouping.Group;
 import picocli.CommandLine;
 import picocli.CommandLine.Option;
@@ -48,7 +51,8 @@ import picocli.CommandLine.Option;
  * {@code *} and {@code ?} as wildcards. Indices count in the order the transforms are applied (0 = the first
  * applied, usually the calibration); the current chain of every view is printed with these indices. Exactly one
  * of the four options has to be given. The removed transforms are printed and the XML is saved unless
- * {@code --dryRun} is set. Not a Spark job.
+ * {@code --dryRun} is set. The calibration of a sheared (stage-scanned) view holds its leftover shear (it is not a
+ * plain scaling); it is kept or removed like any other entry, and removing it prints a warning. Not a Spark job.
  */
 public class ClearRegistrations extends AbstractSelectableViews
 {
@@ -105,6 +109,11 @@ public class ClearRegistrations extends AbstractSelectableViews
 		System.out.println( "Transformations of the " + selected.size() + " selected view(s), [index in order of application] name, matrix; the removed ones marked with 'REMOVED':");
 
 		int numRemoved = 0;
+
+		// sheared (stage-scanned) views whose first applied transformation is removed: that is their calibration, and
+		// their leftover shear is part of it
+		int numShearedWithoutCalibration = 0;
+		BasicViewSetup shearedExample = null;
 
 		for ( final Entry<ViewId, ViewRegistration> reg : regs.entrySet() )
 		{
@@ -166,11 +175,28 @@ public class ClearRegistrations extends AbstractSelectableViews
 			for ( final int pos : sorted )
 				list.remove( pos );
 
+			if ( positions.contains( n - 1 ) )
+			{
+				final BasicViewSetup setup = dataGlobal.getSequenceDescription().getViewSetups().get( reg.getKey().getViewSetupId() );
+
+				if ( Shear.isSheared( setup ) )
+				{
+					++numShearedWithoutCalibration;
+
+					if ( shearedExample == null )
+						shearedExample = setup;
+				}
+			}
+
 			numRemoved += sorted.size();
 			r.updateModel();
 		}
 
 		System.out.println( numRemoved + " transformation(s) removed." );
+
+		// not blocked, as in multiview-reconstruction; the calibration with the leftover can be set again there
+		if ( numShearedWithoutCalibration > 0 )
+			System.out.println( ViewCalibration.leftoverWarning( numShearedWithoutCalibration, shearedExample, "Removing the first applied transformation (index 0)" ) );
 
 		if ( numRemoved == 0 )
 			return null;

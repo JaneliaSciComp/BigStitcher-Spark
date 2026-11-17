@@ -34,9 +34,13 @@ public class OverlappingViews
 
 	/**
 	 * Find all views among the given {@code viewIds} that overlap the given {@code interval}.
-	 * The image interval of each view is transformed into world coordinates
-	 * and checked for overlap with {@code interval}, with a conservative
-	 * extension of 2 pixels in each direction.
+	 * The extent of each view (its image box; for a sheared view its footprint, not the canvas box,
+	 * see {@link ViewUtil#getExtent}) is transformed into world coordinates
+	 * and its bounding box checked for overlap with {@code interval}, with a conservative
+	 * extension of 2 pixels in each direction. The footprint of a sheared view does not fill its
+	 * bounding box, so for such a view the footprint itself has to reach the (extended) interval as
+	 * well ({@link ViewUtil#extentOverlaps}): a block that only the padding of its image reaches does
+	 * not get the view.
 	 *
 	 * @param spimData contains bounds and registrations for all views
 	 * @param viewIds which views to check
@@ -60,7 +64,7 @@ public class OverlappingViews
 		for ( final ViewId viewId : viewIds )
 		{
 			final Interval bounds = ViewUtil.getTransformedBoundingBox( spimData, viewId, registrations.get( viewId ) );
-			if ( ViewUtil.overlaps( expandedInterval, bounds ) )
+			if ( ViewUtil.overlaps( expandedInterval, bounds ) && ViewUtil.extentOverlaps( spimData, viewId, registrations.get( viewId ), expandedInterval ) )
 				overlapping.add( viewId );
 		}
 

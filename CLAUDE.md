@@ -210,6 +210,68 @@ concurrent task for the downsampling levels, plus Bio-Formats plane buffers for 
 
 When adding a new CLI flag, decide which level it belongs at — flags shared across multiple commands belong in `AbstractInfrastructure`, registration-only flags in `AbstractRegistration`.
 
+## Sheared (stage-scanned) stacks (2026-11-17)
+
+mvr 11.0.0-SNAPSHOT (branch `shear-aniso_xy`, design in mvr's `shearing-masks-design.md`, section 12.1 lists this project's part)
+loads sheared stacks through a wrapping loader (`imgloaders.shear.ShearViewerImgLoader`): the container holds the RAW stacks, the
+image of a view is the "canvas" (every plane shifted by whole pixels, zero padded), the nominal shear and the raw size are a view
+setup attribute (`spimdata.shear.Shear`, read with `Shear.of( setup )`), the leftover shear is in the "calibration" entry
+(`ViewCalibration`), and a view's extent for planning is its footprint, never the canvas box (`spimdata.ViewExtent`).
+
+- **`resave` takes the shear** (`SparkResaveN5`): `--shearX` / `--shearY` (raw pixels per plane) and `--planeSpacing` (new z voxel
+  size) are repeatable `List<String>` options without a picocli `split`, each value `<view setups>=<value>` with ids and ranges
+  (`0-3,8=13.52`; just a value = all view setups; several values may also be joined by `;`), plus `--dropExistingContent`. This is
+  what mvr's `ActionToSparkCli` renders for a GUI resave with a shear; parsed by `ShearResave.parsePerSetup` (`SparkResaveN5.perSetup`,
+  which also refuses a view setup that is not resaved; mvr ignores those). Everything is checked before the container is
+  touched: `ShearResave.validate`, `newShears`, `existingContent` (refused without `--dropExistingContent`), and the levels
+  (`ShearPyramid.proposeMipmaps` without `-ds`, `ShearPyramid.check` on a given `-ds`, refused with its message).
+  With sheared view setups (new ones, or a dataset that is sheared already) the dataset that is written is what mvr's
+  `Resave_N5Api.resaveN5` makes, from the same public code: `SpimData2Tools.reduceSpimData2` of the resaved views,
+  `ShearResave.shearedDataset` for new shears (shear attribute, canvas size, plane spacing, calibration rebuilt, content of those
+  views dropped), the base loader wrapped in a `ShearViewerImgLoader`, the base path of the output XML, and the same `resave`
+  record in the action history (`Resave_N5Api.recordShear`; the only case in which `resave` records anything). The images are
+  written by the unchanged tasks: `N5ApiTools.assembleDimensions` and `resaveS0Block` take raw sizes and the loader below the
+  wrapper, so a second resave of a sheared dataset writes raw stacks again and keeps wrapper and attribute.
+  Without sheared view setups the command is what it was (the loaded dataset with the new loader, nothing reduced or recorded).
+  Two details: with sheared view setups the N5 loader is created from a `File` as in mvr (the XML then says `name.n5/`, with a URI
+  `name.n5`), and `AllenOMEZarrLoader` now gets `storageFormat` instead of a hard-coded `ZARR` (found on the way: `resave -s ZARR2`
+  threw at the very end, after writing all images, because a v3 reader was opened on the v2 container, and wrote no XML).
+  mvr has no public helper that creates the base loader for a container (inline in `resaveN5`), and `Resave_N5Api.readsFrom`
+  (refuses to delete the container the views are read from) is package-private: `--overwriteExistingDatasets` into the input
+  container is not guarded here.
+  Tests `TestSparkResaveShear` (fixture `ShearTestData`: small raw N5 datasets, as mvr's non-public `TestShearResave` fixture):
+  the XML without its action history is text-identical to mvr's and every pixel of every level of raw stacks and canvases equal,
+  for N5, OME-Zarr v3 and v2, with the arguments rendered by `ActionToSparkCli` from mvr's record; second resave; refusals.
+- **Shaded jars** merge `META-INF/json/mpicbg.spim.data.generic.base.ViewSetupAttributeIo` (an `AppendingTransformer` next to the
+  one for `ImgLoaderIo`): spim_data's jar lists channel/angle/illumination/tile there, mvr's jar the shear; with first-wins one copy
+  is lost (`Shear.checkAttributeRegistry` repairs a missing shear entry and refuses missing spim_data entries). Verified with
+  `mvn -DskipTests package -Pfatjar`: 5 entries in the merged file, and `java -cp <cluster jar> ...ClearRegistrations --dryRun`
+  read a sheared XML. The `install` shims use the plain class path (every jar keeps its own index), nothing to do there.
+- **`split-images`** refuses a dataset with a sheared view setup before anything is computed ("Splitting sheared views is not
+  supported yet"); with it `fusion -fm THIN_PLATE_SPLINE` is not available for sheared data.
+- **Extent instead of image box** (`ViewUtil.getExtent`): `ViewUtil.getTransformedBoundingBox` (box around the extent) and
+  `ViewUtil.extentOverlaps` (for a sheared view the exact `ParallelepipedOverlap.intersects` of footprint and block; the box
+  around a footprint is the canvas box again when the registration is axis-aligned, so the box alone tells nothing) decide the
+  views of a fusion block in `OverlappingViews`; `GenerateComputeBlockMasks`; the solver's map-back
+  (`TransformationTools.computeMapBackModel( ViewExtent, ... )`); `Screenshot.registeredBox` (was already mvr's extent box, the
+  fallback for a view setup without a size too now) and `HeadlessBdvRenderer.estimateDisplayRange` (samples of a sheared view only
+  inside its extent; the padding gave a lower percentile of 0); `ApplyTransformation.transformedCenter`. Through mvr without a
+  change here: pair selection (`SimpleBoundingBoxOverlap`, exact), weak links, the fused bounding box. For ordinary views every
+  one of these computes what it did. NOT changed yet: the prefetch (`OverlappingBlocks`, `ViewUtil.findOverlappingBlocks`; its
+  first test inherits the extent box through `getTransformedBoundingBox`), `SparkInterestPointDetection`, the intensity commands,
+  `SparkFusion`'s split/TPS code.
+- **`fusion --coverageMasks` / `--coverageMaskOffset`** are the former `--masks` / `--maskOffset` (no alias: "masks" is kept for
+  per-view input masks) and paint the extent of the views.
+- **`apply-transformation`** refuses a transform that mirrors (`mirrors()`: negative determinant, so `--mirror`, but also such a
+  `--scale` or `--affine`) together with `--applyFirst` when a selected view is sheared: at the pixel end of the list it would
+  mirror the leftover shear as well. **`clear-registrations`** needed no change for the calibration with the leftover (it never
+  looked into the matrices); it prints mvr's `ViewCalibration.leftoverWarning` when the first applied transformation of a
+  sheared view is removed. Tests `TestShearedViews` (a sheared and an ordinary view, the canvas more than two thirds padding).
+- **The installed mvr snapshot can be older than mvr's working tree** (other work lands there in parallel): on 2026-11-17 the
+  jar in `~/.m2` was of commit f17e4424e while the tree already had `LazyFusionTools.viewExtent` / `boxCorners` of the next
+  commits. Check an mvr method against the installed jar (`javap -cp ~/.m2/.../multiview-reconstruction-11.0.0-SNAPSHOT.jar`)
+  or `git show <installed commit>:<file>` before using it.
+
 ## Recent Themes (November 2026): dataset definition and transformations from the command line
 
 - `nonrigid-fusion` (`SparkNonRigidFusion`) was removed on 2026-11-17 without a replacement command, because mvr removes

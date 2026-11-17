@@ -30,12 +30,15 @@ import mpicbg.spim.data.registration.ViewTransformAffine;
 import mpicbg.spim.data.sequence.ViewDescription;
 import mpicbg.spim.data.sequence.ViewId;
 import net.imglib2.Dimensions;
+import net.imglib2.realtransform.AffineGet;
 import net.imglib2.realtransform.AffineTransform3D;
 import net.preibisch.bigstitcher.spark.abstractcmdline.AbstractSelectableViews;
 import net.preibisch.bigstitcher.spark.util.Import;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
+import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
 import net.preibisch.mvrecon.fiji.spimdata.ViewSetupUtils;
 import net.preibisch.mvrecon.fiji.spimdata.XmlIoSpimData2;
+import net.preibisch.mvrecon.fiji.spimdata.shear.Shear;
 import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.grouping.Group;
 import picocli.CommandLine;
 import picocli.CommandLine.Option;
@@ -46,7 +49,9 @@ import picocli.CommandLine.Option;
  * transform is a rotation about an axis, a translation, a scaling, a mirror, a full affine matrix, or the
  * translation that puts the centre of every selected view onto the centre of a reference view; exactly one of them
  * per call. A shear is deliberately not offered yet: BigDataViewer's interpolation of a sheared view breaks down and
- * the images are not shown properly (future work). Not a Spark job.
+ * the images are not shown properly (future work); stage-scanned stacks become sheared through {@code resave}. For
+ * such sheared views a mirror (a transform with a negative determinant) is refused with {@code --applyFirst}: in
+ * their pixel coordinates it would mirror the leftover shear of the calibration as well. Not a Spark job.
  */
 public class ApplyTransformation extends AbstractSelectableViews
 {
@@ -61,7 +66,7 @@ public class ApplyTransformation extends AbstractSelectableViews
 	@Option(names = { "--scale" }, description = "scaling sx,sy,sz about the origin, e.g. --scale 1,1,2")
 	private String scale = null;
 
-	@Option(names = { "--mirror" }, description = "mirror one axis (x, y or z) about the origin, e.g. --mirror z (reverses the slice order of a view)")
+	@Option(names = { "--mirror" }, description = "mirror one axis (x, y or z) about the origin, e.g. --mirror z (reverses the slice order of a view); for sheared (stage-scanned) views not together with --applyFirst")
 	private String mirror = null;
 
 	@Option(names = { "--affine" }, description = "a full affine as 12 comma-separated values, row-major as in the XML: m00,m01,m02,m03,m10,m11,m12,m13,m20,m21,m22,m23")
@@ -73,7 +78,7 @@ public class ApplyTransformation extends AbstractSelectableViews
 	@Option(names = { "--name" }, description = "name of the new view transform in the XML (default: a description of the transform, like the dialog's)")
 	private String name = null;
 
-	@Option(names = { "--applyFirst" }, description = "apply the transform BEFORE the existing ones of each view, i.e. to the image's pixel coordinates, instead of after them (default: after, like the dialog)")
+	@Option(names = { "--applyFirst" }, description = "apply the transform BEFORE the existing ones of each view, i.e. to the image's pixel coordinates, instead of after them (default: after, like the dialog). A mirror (--mirror, or a scaling or affine with a negative determinant) is refused this way for sheared (stage-scanned) views: it would also mirror the leftover shear in their calibration")
 	private boolean applyFirst = false;
 
 	@Override
@@ -163,6 +168,25 @@ public class ApplyTransformation extends AbstractSelectableViews
 			return null;
 		}
 
+		// a mirror is never applied in the pixel frame of a sheared (stage-scanned) view: there it comes before the
+		// calibration, which holds the leftover shear of the view, and would mirror that as well
+		if ( applyFirst && model != null && mirrors( model ) )
+		{
+			final ArrayList< ViewId > sheared = new ArrayList<>();
+
+			for ( final ViewId viewId : viewIdsGlobal )
+				if ( Shear.isSheared( dataGlobal.getSequenceDescription().getViewSetups().get( viewId.getViewSetupId() ) ) )
+					sheared.add( viewId );
+
+			if ( !sheared.isEmpty() )
+			{
+				System.err.println( "ERROR: a mirror cannot be applied first (--applyFirst) to sheared (stage-scanned) views, and " + sheared.size() + " of the " + viewIdsGlobal.size() +
+						" selected views are sheared (e.g. " + Group.pvid( sheared.get( 0 ) ) + "): in the pixel coordinates of such a view the mirror would also mirror the leftover shear " +
+						"that is part of its calibration (an error of twice the leftover per plane). Apply the mirror without --applyFirst (after the existing transforms), or select only views that are not sheared. Nothing was changed." );
+				return null;
+			}
+		}
+
 		// the reference of --centerOnView
 		double[] referenceCenter = null;
 		ViewId referenceView = null;
@@ -245,14 +269,29 @@ public class ApplyTransformation extends AbstractSelectableViews
 		return m;
 	}
 
-	/** the centre of the view's image, {@code (size - 1) / 2} per axis, through the view's current full transform */
+	/** whether a transform mirrors, i.e. its linear part has a negative determinant ({@code --mirror}, but also a scaling or an affine that mirrors) */
+	public static boolean mirrors( final AffineGet m )
+	{
+		return m.get( 0, 0 ) * ( m.get( 1, 1 ) * m.get( 2, 2 ) - m.get( 1, 2 ) * m.get( 2, 1 ) )
+				- m.get( 0, 1 ) * ( m.get( 1, 0 ) * m.get( 2, 2 ) - m.get( 1, 2 ) * m.get( 2, 0 ) )
+				+ m.get( 0, 2 ) * ( m.get( 1, 0 ) * m.get( 2, 1 ) - m.get( 1, 1 ) * m.get( 2, 0 ) ) < 0;
+	}
+
+	/**
+	 * the centre of the view's image, {@code (size - 1) / 2} per axis, through the view's current full transform; for a
+	 * sheared (stage-scanned) view the centre of its extent ({@link ViewExtent}: the raw stack where the image loader
+	 * places it), which is also the centre of its canvas
+	 */
 	public static double[] transformedCenter( final SpimData2 data, final ViewId viewId )
 	{
 		final ViewDescription vd = data.getSequenceDescription().getViewDescription( viewId );
-		final Dimensions size = ViewSetupUtils.getSizeOrLoad( vd.getViewSetup(), vd.getTimePoint(), data.getSequenceDescription().getImgLoader() );
+		final ViewExtent extent = ViewExtent.of( vd.getViewSetup(), ViewSetupUtils.getSizeOrLoad( vd.getViewSetup(), vd.getTimePoint(), data.getSequenceDescription().getImgLoader() ) );
+		final Dimensions size = extent.size();
 		final double[] c = new double[ 3 ];
 		for ( int d = 0; d < 3; ++d )
 			c[ d ] = ( size.dimension( d ) - 1 ) / 2.0;
+		if ( !extent.isImageBox() )
+			extent.boxToView().apply( c, c );
 		final ViewRegistration vr = data.getViewRegistrations().getViewRegistration( viewId );
 		vr.updateModel();
 		final double[] out = new double[ 3 ];

@@ -36,7 +36,6 @@ import mpicbg.spim.data.sequence.ViewDescription;
 import mpicbg.spim.data.sequence.ViewId;
 import mpicbg.spim.data.sequence.ViewSetup;
 import net.imglib2.Dimensions;
-import net.imglib2.FinalRealInterval;
 import net.imglib2.RealInterval;
 import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.type.numeric.ARGBType;
@@ -49,6 +48,7 @@ import net.preibisch.bigstitcher.spark.render.HeadlessBdvRenderer;
 import net.preibisch.bigstitcher.spark.render.HeadlessBdvRenderer.Frame;
 import net.preibisch.bigstitcher.spark.render.ScreenshotManifest;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
+import net.preibisch.mvrecon.fiji.spimdata.ViewExtent;
 import net.preibisch.mvrecon.fiji.spimdata.ViewSetupUtils;
 import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.grouping.Group;
 import net.preibisch.mvrecon.process.interestpointregistration.pairwise.constellation.overlap.SimpleBoundingBoxOverlap;
@@ -481,7 +481,11 @@ public class Screenshot extends AbstractSelectableViews
 		return Double.isFinite( min ) ? min : 1.0;
 	}
 
-	/** the registered bounding box of a view in the global frame (the size is loaded if the XML has none) */
+	/**
+	 * the registered bounding box of a view in the global frame (the size is loaded if the XML has none): the box
+	 * around the extent of the view ({@link ViewExtent}), which is its image, and for a sheared (stage-scanned) view
+	 * the footprint of its raw stack, not the zero-padded canvas the image loader serves
+	 */
 	static RealInterval registeredBox( final SpimData2 data, final ViewId v )
 	{
 		final ViewSetup vs = data.getSequenceDescription().getViewSetups().get( v.getViewSetupId() );
@@ -491,11 +495,8 @@ public class Screenshot extends AbstractSelectableViews
 			return b;
 		final ViewDescription vd = data.getSequenceDescription().getViewDescription( v );
 		final Dimensions size = ViewSetupUtils.getSizeOrLoad( vs, vd.getTimePoint(), data.getSequenceDescription().getImgLoader() );
-		final double[] mn = new double[ 3 ], mx = new double[ 3 ];
-		for ( int d = 0; d < 3; ++d )
-			mx[ d ] = size.dimension( d ) - 1;
 		vr.updateModel();
-		return vr.getModel().estimateBounds( new FinalRealInterval( mn, mx ) );
+		return ViewExtent.of( vs, size ).boundingBox( vr.getModel() );
 	}
 
 	static Map< Integer, double[] > parseRanges( final String[] range )
