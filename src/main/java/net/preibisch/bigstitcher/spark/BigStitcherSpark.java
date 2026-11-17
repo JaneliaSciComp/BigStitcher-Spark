@@ -74,7 +74,6 @@ public class BigStitcherSpark implements Runnable
 		COMMANDS.put( "solve-intensities", IntensitySolver.class );
 		COMMANDS.put( "create-fusion-container", CreateFusionContainer.class );
 		COMMANDS.put( "fusion", SparkFusion.class );
-		COMMANDS.put( "nonrigid-fusion", SparkNonRigidFusion.class );
 		// utils
 		COMMANDS.put( "define-dataset", DefineDataset.class );
 		COMMANDS.put( "apply-transformation", ApplyTransformation.class );

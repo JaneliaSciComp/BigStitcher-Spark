@@ -29,7 +29,6 @@ import java.util.List;
 import mpicbg.spim.data.SpimData;
 import mpicbg.spim.data.sequence.ViewDescription;
 import mpicbg.spim.data.sequence.ViewId;
-import net.preibisch.bigstitcher.spark.SparkFusion.DataTypeFusion;
 import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.boundingbox.BoundingBox;
 import net.preibisch.mvrecon.process.boundingbox.BoundingBoxTools;
@@ -79,26 +78,6 @@ public class Import {
 		}
 
 		return bb;
-	}
-
-	/**
-	 * Checks that an intensity range was given when fusing to an integer output type.
-	 *
-	 * @param datatype the output data type
-	 * @param minIntensity the minimum input intensity to map to the output range, may be {@code null}
-	 * @param maxIntensity the maximum input intensity to map to the output range, may be {@code null}
-	 * @throws IllegalArgumentException if {@code datatype} is {@code UINT8} or {@code UINT16} and either intensity
-	 *         is {@code null}
-	 */
-	public static void validateInputParameters(
-			final DataTypeFusion datatype,
-			final Double minIntensity,
-			final Double maxIntensity )
-			throws IllegalArgumentException
-	{
-		if ( ( datatype == DataTypeFusion.UINT8 || datatype == DataTypeFusion.UINT16 ) && (minIntensity == null || maxIntensity == null ) ) {
-			throw new IllegalArgumentException( "When selecting UINT8 or UINT16 you need to specify minIntensity and maxIntensity." );
-		}
 	}
 
 	/**

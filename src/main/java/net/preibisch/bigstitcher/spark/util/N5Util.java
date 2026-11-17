@@ -33,21 +33,17 @@ import org.janelia.saalfeldlab.n5.RawCompression;
 import org.janelia.saalfeldlab.n5.XzCompression;
 import org.janelia.saalfeldlab.n5.blosc.BloscCompression;
 import org.janelia.saalfeldlab.n5.hdf5.N5HDF5Writer;
-import org.janelia.saalfeldlab.n5.imglib2.N5Utils;
 import org.janelia.saalfeldlab.n5.universe.StorageFormat;
 import org.janelia.scicomp.n5.zstandard.ZstandardCompression;
 
-import net.imglib2.RandomAccessibleInterval;
-import net.imglib2.type.NativeType;
 import net.preibisch.bigstitcher.spark.CreateFusionContainer.Compressions;
 import net.preibisch.legacy.io.IOFunctions;
 import util.URITools;
 
 /**
  * Static helpers for writing fused volumes with N5: creating an {@link N5Writer} for a
- * {@link StorageFormat} (with one shared {@link N5HDF5Writer} per JVM for HDF5 output), mapping the
- * command-line {@link Compressions} choice to an N5 {@link Compression}, and saving blocks while
- * skipping empty ones where the backend allows it.
+ * {@link StorageFormat} (with one shared {@link N5HDF5Writer} per JVM for HDF5 output) and mapping the
+ * command-line {@link Compressions} choice to an N5 {@link Compression}.
  */
 public class N5Util
 {
@@ -58,37 +54,6 @@ public class N5Util
 	 * against this field and only close it if it is not the shared one.
 	 */
 	public static N5HDF5Writer sharedHDF5Writer = null;
-
-	/**
-	 * Like {@link N5Utils#saveNonEmptyBlock(RandomAccessibleInterval, N5Writer, String, long[], NativeType)},
-	 * i.e. blocks that only contain the default value are not written (deleted) - except for HDF5.
-	 *
-	 * HDF5 cannot delete chunks; n5-hdf5 (3.0.0) emulates deleteBlock() by writing a zero block of the
-	 * full block size. At the dataset boundary that block extends beyond the extent and HDF5 fails with
-	 * "selection + offset not within extent". For HDF5 we therefore always write every (cropped) block.
-	 *
-	 * (Same as N5ApiTools.saveNonEmptyBlock() in multiview-reconstruction &gt;= 9.0.12)
-	 *
-	 * @param <T> pixel type of the block
-	 * @param source the block data to write (its size may be cropped at the dataset boundary)
-	 * @param n5 the writer
-	 * @param dataset path of the dataset inside the container
-	 * @param gridOffset position of the block in the dataset's block grid (in units of blocks)
-	 * @param defaultValue the value regarded as "empty"; a block containing only this value is deleted
-	 *        instead of written (ignored for HDF5, where the block is always written)
-	 */
-	public static < T extends NativeType< T > > void saveNonEmptyBlock(
-			final RandomAccessibleInterval< T > source,
-			final N5Writer n5,
-			final String dataset,
-			final long[] gridOffset,
-			final T defaultValue )
-	{
-		if ( n5 instanceof N5HDF5Writer )
-			N5Utils.saveBlock( source, n5, dataset, gridOffset );
-		else
-			N5Utils.saveNonEmptyBlock( source, n5, dataset, gridOffset, defaultValue );
-	}
 
 	/**
 	 * Creates or opens an {@link N5Writer} for a container. For {@code HDF5} the parent directory is

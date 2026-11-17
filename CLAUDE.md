@@ -18,7 +18,7 @@ mvn clean install -DskipTests
 ### Key mvr packages used here
 - `process.fusion.blk.*` — `BlkAffineFusion`, `BlkThinPlateSplineFusion` (fusion entry points)
 - `process.fusion.intensity.*` — `IntensityCorrection`, `Coefficients`, `ViewPairCoefficientMatchesIO`
-- `process.fusion.transformed.*` — `TransformVirtual`, `nonrigid.NonRigidTools`
+- `process.fusion.transformed.*` — `TransformVirtual`
 - `process.export.{ExportN5Api, RetryTracker}`
 - `process.n5api.N5ApiTools` (+ `MultiResolutionLevelInfo`, `setupBdvDatasetsN5/HDF5/OMEZARR_ResaveRaw`, `setupMultiResolutionPyramid`, `assembleJobs`, `resaveS0Block`, `writeDownsampledBlock`, `writeDownsampledBlock5dOMEZARR`)
 - `process.splitting.*` — `SplitOctTree`, `SplitView`, `SplitResult`, `ConsensusSetCriterion`, `CrossViewCorrespondenceCriterion`, `OctTreeSplitCriterion`, `SplitDistributeEvenly`, `SplittingTools`
@@ -53,7 +53,6 @@ src/main/java/net/preibisch/bigstitcher/spark/
 │   ├── HeadlessBdvRenderer.java          # sources/converters, BasicViewerState, MultiResolutionRenderer, MIP target, PNG
 │   └── ScreenshotManifest.java           # --json manifest and BDVFlyThrough-style transform files (Gson)
 ├── util/                                 # Spark/N5/IO helpers
-│   ├── BDVSparkInstantiateViewSetup.java
 │   ├── DataTypeUtil.java
 │   ├── Downsampling.java
 │   ├── Import.java
@@ -78,7 +77,6 @@ src/main/java/net/preibisch/bigstitcher/spark/
 ├── SparkGeometricDescriptorMatching.java
 ├── SparkInterestPointDetection.java
 ├── SparkIntensityMatching.java
-├── SparkNonRigidFusion.java
 ├── SparkPairwiseStitching.java
 ├── Screenshot.java                       # headless BDV screenshots of pairs / overview / single views (driver-only)
 ├── SparkResaveN5.java
@@ -214,6 +212,11 @@ When adding a new CLI flag, decide which level it belongs at — flags shared ac
 
 ## Recent Themes (November 2026): dataset definition and transformations from the command line
 
+- `nonrigid-fusion` (`SparkNonRigidFusion`) was removed on 2026-11-17 without a replacement command, because mvr removes
+  the old non-rigid fusion it was built on (`NonRigidTools`). The non-rigid route is `fusion -fm THIN_PLATE_SPLINE` on a
+  split dataset (`split-images`). Removed with it, since nothing else used them: `util.BDVSparkInstantiateViewSetup`,
+  `N5Util.saveNonEmptyBlock` (mvr's `N5ApiTools.saveNonEmptyBlock` is the same) and `Import.validateInputParameters(
+  DataTypeFusion, min, max )`. `.gitignore` keeps `/nonrigid-fusion` for the shims of earlier installs, as `/affine-fusion`.
 - `screenshot` (`Screenshot` + `render/`, driver-only, 2026-11-08; Stephan's hand-off for the judge-alignment skill): renders
   what BDV shows for the selected views under their current registrations into PNGs with no window (`java.awt.headless` set
   in `main()`/`call()`). Recipe: `WrapBasicImgLoader.wrapImgLoaderIfNecessary` (non-BDV loaders such as the simulated one),
