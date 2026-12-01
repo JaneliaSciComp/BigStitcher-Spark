@@ -57,6 +57,7 @@ import net.preibisch.mvrecon.fiji.spimdata.SpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.XmlIoSpimData2;
 import net.preibisch.mvrecon.fiji.spimdata.boundingbox.BoundingBoxes;
 import net.preibisch.mvrecon.fiji.spimdata.imgloaders.filemap2.FileMapEntry;
+import net.preibisch.mvrecon.fiji.plugin.Specify_Shear;
 import net.preibisch.mvrecon.fiji.spimdata.imgloaders.filemap2.FileMapImgLoaderLOCI2;
 import net.preibisch.mvrecon.fiji.spimdata.intensityadjust.IntensityAdjustments;
 import net.preibisch.mvrecon.fiji.spimdata.interestpoints.ViewInterestPoints;
@@ -102,6 +103,11 @@ public class DefineDataset extends AbstractInfrastructure
 	@Option(names = { "--unit" }, description = "unit of the voxel sizes (default: the files' metadata, or um when --voxelSize is given)")
 	private String unit = null;
 
+	@Option(names = { "--shear" }, description = "for stage-scanned (sheared) stacks: the shear x,y in raw pixels per plane, one option per image or a single one for all, e.g. --shear 13.52,0 --shear 6.23,0 --shear 0,0 "
+			+ "(raw pixel (x, y, z) belongs at x + shearX * z and y + shearY * z; 0,0 = not sheared). The stacks stay as they are: the dataset loads them with every plane shifted by whole pixels and keeps the rest of the shear in the calibration. "
+			+ "For a sheared view the z of --voxelSize is the plane spacing along the optical axis, not the stage step (default: not sheared)")
+	private List< String > shears = null;
+
 	@Option(names = { "--overwrite" }, description = "replace an existing XML (default: refuse)")
 	private boolean overwrite = false;
 
@@ -120,13 +126,14 @@ public class DefineDataset extends AbstractInfrastructure
 
 		final int n = images.size();
 		final List< Integer > angleIds, tileIds, illumIds;
-		final List< double[] > voxel;
+		final List< double[] > voxel, shear;
 		try
 		{
 			angleIds = perImage( angles, n, "--angle", null );
 			tileIds = perImage( tiles, n, "--tile", 0 );
 			illumIds = perImage( illuminations, n, "--illumination", 0 );
 			voxel = perImageVoxelSize( voxelSizes, n );
+			shear = perImageShear( shears, n );
 		}
 		catch ( final IllegalArgumentException e )
 		{
@@ -138,6 +145,9 @@ public class DefineDataset extends AbstractInfrastructure
 		final List< ViewSetup > setups = new ArrayList<>();
 		final Map< Integer, FileMapEntry > setupToEntry = new HashMap<>();
 		final Set< String > attributeCombinations = new HashSet<>();
+
+		// stage-scanned stacks: the shear of the view setups that have one
+		final Map< Integer, double[] > shearOfSetup = new HashMap<>();
 
 		for ( int i = 0; i < n; ++i )
 		{
@@ -202,6 +212,9 @@ public class DefineDataset extends AbstractInfrastructure
 				setups.add( new ViewSetup( setupId, Integer.toString( setupId ), size, voxelSize, tile, channel, angle, illum ) );
 				setupToEntry.put( setupId, entry );
 
+				if ( shear != null && ( shear.get( i )[ 0 ] != 0 || shear.get( i )[ 1 ] != 0 ) )
+					shearOfSetup.put( setupId, shear.get( i ).clone() );
+
 				System.out.println( "ViewSetup " + setupId + ": " + file.getName() + " (series 0, channel " + entry.channel() + "), size " +
 						size.dimension( 0 ) + " x " + size.dimension( 1 ) + " x " + size.dimension( 2 ) + ", voxel size " +
 						voxelSize.dimension( 0 ) + " x " + voxelSize.dimension( 1 ) + " x " + voxelSize.dimension( 2 ) + " " + voxelSize.unit() + ", " + combination );
@@ -234,9 +247,31 @@ public class DefineDataset extends AbstractInfrastructure
 		for ( final ViewRegistration vr : vrs.getViewRegistrationsOrdered() )
 			System.out.println( "\tViewSetup " + vr.getViewSetupId() + ": " + vr.getTransformList().get( vr.getTransformList().size() - 1 ).asAffine3D() );
 
-		final SpimData2 data = new SpimData2(
+		final SpimData2 unsheared = new SpimData2(
 				URITools.getParentURI( xmlURI ), sd, vrs,
 				new ViewInterestPoints(), new BoundingBoxes(), new PointSpreadFunctions(), new StitchingResults(), new IntensityAdjustments() );
+
+		// stage-scanned stacks: the views become sheared as they are (multiview-reconstruction's "Specify Shear"), no
+		// image is rewritten; a resave afterwards writes the raw stacks with resolution levels that fit the shear
+		final SpimData2 data;
+
+		if ( shearOfSetup.isEmpty() )
+		{
+			data = unsheared;
+		}
+		else
+		{
+			final Specify_Shear.Specification specification = new Specify_Shear.Specification();
+			specification.shear.putAll( shearOfSetup );
+
+			data = Specify_Shear.specify( unsheared, new ArrayList<>( sd.getViewDescriptions().keySet() ), specification );
+
+			if ( data == null )
+			{
+				System.err.println( "ERROR: the shear could not be specified (see above)." );
+				return null;
+			}
+		}
 
 		if ( dryRun )
 		{
@@ -264,6 +299,32 @@ public class DefineDataset extends AbstractInfrastructure
 		if ( values.size() != n )
 			throw new IllegalArgumentException( option + " has " + values.size() + " values for " + n + " images; give one per image or a single one for all." );
 		return values;
+	}
+
+	/** {@code null} without {@code --shear}; otherwise one {@code x,y} pair per image (a single one is repeated). */
+	static List< double[] > perImageShear( final List< String > values, final int n )
+	{
+		if ( values == null || values.isEmpty() )
+			return null;
+		if ( values.size() != 1 && values.size() != n )
+			throw new IllegalArgumentException( "--shear has " + values.size() + " values for " + n + " images; give one per image or a single one for all." );
+		final List< double[] > out = new ArrayList<>();
+		for ( int i = 0; i < n; ++i )
+		{
+			final String s = values.get( values.size() == 1 ? 0 : i );
+			final String[] parts = s.split( "," );
+			if ( parts.length != 2 )
+				throw new IllegalArgumentException( "--shear '" + s + "' is not x,y (pixels per plane)." );
+			final double[] v = new double[ 2 ];
+			for ( int d = 0; d < 2; ++d )
+			{
+				v[ d ] = Double.parseDouble( parts[ d ].trim() );
+				if ( !Double.isFinite( v[ d ] ) )
+					throw new IllegalArgumentException( "--shear '" + s + "' must be two numbers." );
+			}
+			out.add( v );
+		}
+		return out;
 	}
 
 	/** {@code null} without {@code --voxelSize}; otherwise one {@code x,y,z} triple per image (a single one is repeated). */
