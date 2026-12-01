@@ -14,6 +14,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -623,6 +624,8 @@ public class SpimDatasetBuilder {
 	private boolean swapXY = false;
 	private boolean flipX = false;
 	private boolean flipY = false;
+	private final Double[] voxelSize = new Double[3];
+	private String voxelSizeUnit = null;
 
 	public SpimDatasetBuilder(String fileNamePattern )
 	{
@@ -643,6 +646,24 @@ public class SpimDatasetBuilder {
 		return this;
 	}
 
+	/**
+	 * Replace the voxel size read from the image metadata for every view, per axis like the voxel size fields of
+	 * mvr's FileListDatasetDefinition: a null value keeps the metadata's for that axis (or unit).
+	 * The tile locations stay as they are.
+	 */
+	public SpimDatasetBuilder overrideVoxelSize(Double x, Double y, Double z, String unit)
+	{
+		Double[] values = { x, y, z };
+		for (int d = 0; d < 3; d++) {
+			if (values[d] != null && !(values[d] > 0)) {
+				throw new IllegalArgumentException("The voxel size in " + "xyz".charAt(d) + " must be positive, not " + values[d]);
+			}
+			this.voxelSize[d] = values[d];
+		}
+		this.voxelSizeUnit = unit;
+		return this;
+	}
+
 	public SpimData2 createDataset(URI imagePath) {
 		List<StackFile> stackFiles = getStackFiles(imagePath);
 
@@ -657,6 +678,7 @@ public class SpimDatasetBuilder {
 				.getSequenceDescription();
 
 		transformTileLocations(sequenceDescription);
+		overrideVoxelSizes(sequenceDescription);
 
 		// get the min resolution from all calibrations
 		double minResolution = DatasetCreationUtils.minResolution(
@@ -681,6 +703,29 @@ public class SpimDatasetBuilder {
 				new StitchingResults(),
 				new IntensityAdjustments()
 		);
+	}
+
+	private void overrideVoxelSizes(SequenceDescription sequenceDescription) {
+		if (voxelSize[0] == null && voxelSize[1] == null && voxelSize[2] == null && voxelSizeUnit == null) {
+			return;
+		}
+		// views mostly share one voxel size, report each change once with its number of views
+		Map<String, Integer> changes = new LinkedHashMap<>();
+		for (ViewSetup vs : sequenceDescription.getViewSetupsOrdered()) {
+			VoxelDimensions old = vs.getVoxelSize();
+			double[] values = new double[3];
+			for (int d = 0; d < 3; d++) {
+				values[d] = voxelSize[d] != null ? voxelSize[d] : old.dimension(d);
+			}
+			VoxelDimensions newVoxelSize = new FinalVoxelDimensions(voxelSizeUnit != null ? voxelSizeUnit : old.unit(), values);
+			vs.setVoxelSize(newVoxelSize);
+			changes.merge(toString(old) + " -> " + toString(newVoxelSize), 1, Integer::sum);
+		}
+		changes.forEach((change, n) -> System.out.println("Voxel size of " + n + " view setups: " + change));
+	}
+
+	private static String toString(VoxelDimensions v) {
+		return v.dimension(0) + " x " + v.dimension(1) + " x " + v.dimension(2) + " " + v.unit();
 	}
 
 	private void transformTileLocations(SequenceDescription sequenceDescription) {

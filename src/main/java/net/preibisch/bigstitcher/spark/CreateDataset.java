@@ -35,6 +35,18 @@ public class CreateDataset extends AbstractBasic implements Callable<Void>, Seri
 	@Option(names = {"--flip-y"}, description = "Negate the y stage positions read from the image metadata (default: false)")
 	private boolean flipY = false;
 
+	@Option(names = {"--voxelSizeX"}, description = "Voxel size in x for all views, replacing the one read from the image metadata (default: the metadata's)")
+	private Double voxelSizeX = null;
+
+	@Option(names = {"--voxelSizeY"}, description = "Voxel size in y for all views, replacing the one read from the image metadata (default: the metadata's)")
+	private Double voxelSizeY = null;
+
+	@Option(names = {"--voxelSizeZ"}, description = "Voxel size in z for all views, replacing the one read from the image metadata (default: the metadata's)")
+	private Double voxelSizeZ = null;
+
+	@Option(names = {"--voxelSizeUnit"}, description = "Unit of the voxel sizes for all views, replacing the one read from the image metadata (default: the metadata's)")
+	private String voxelSizeUnit = null;
+
 	@Override
 	public Void call() throws Exception {
 		this.setRegion();
@@ -52,7 +64,8 @@ public class CreateDataset extends AbstractBasic implements Callable<Void>, Seri
 
 	private SpimData2 createDataset() {
 		SpimDatasetBuilder spimDatasetBuilder = new SpimDatasetBuilder(inputPattern)
-				.transformStagePositions(swapXY, flipX, flipY);
+				.transformStagePositions(swapXY, flipX, flipY)
+				.overrideVoxelSize(voxelSizeX, voxelSizeY, voxelSizeZ, voxelSizeUnit);
 		return spimDatasetBuilder.createDataset(URITools.toURI(inputPath));
 	}
 
