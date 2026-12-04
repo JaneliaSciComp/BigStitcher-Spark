@@ -8,7 +8,7 @@ See `README.md` for usage. This file contains technical / co-dev notes.
 
 ## Co-development with mvr
 
-This project pins to `multiview-reconstruction 10.0.2-SNAPSHOT` (mvr `master`, since 2026-11-15 for the embeddings as one table per array; the released 10.0.0 before that, 10.0.0-SNAPSHOT of branch `scalespace-pr108` until 2026-11-09) and imports ~30+ mvr packages directly. SNAPSHOT is **not** in Maven Central — every mvr change must be installed locally before BigStitcher-Spark sees it:
+This project pins to the released `multiview-reconstruction 10.0.2` (since 2026-12-01; 10.0.2-SNAPSHOT of mvr `master` from 2026-11-15 for the embeddings as one table per array, the released 10.0.0 before that, 10.0.0-SNAPSHOT of branch `scalespace-pr108` until 2026-11-09) and imports ~30+ mvr packages directly. A release is resolved from maven.scijava.org. Whenever the pin is a SNAPSHOT again (co-development), remember that SNAPSHOTs are **not** in any remote repository — every mvr change must be installed locally before BigStitcher-Spark sees it:
 
 ```bash
 cd /path/to/multiview-reconstruction
@@ -93,7 +93,7 @@ The `install` script runs `mvn install`, then generates per-command shell wrappe
 Parent: `pom-scijava` `44.0.0` (matches mvr; provides Java 21 defaults and the managed `imglib2` / `spim_data` base versions, so those are **no longer pinned here** — inherited from the parent to stay in lock-step with mvr).
 
 Currently pinned (top of `pom.xml`):
-- `multiview-reconstruction.version` = `10.0.2-SNAPSHOT` (mvr `master` after the release 10.0.0, which has the Zarr interest point store, one `InterestPoint` class with response/sigma/intensity, filtered labels and the scale space; the snapshot adds the embeddings as one table per array, mvr commit a6d3bf9f5 of 2026-11-14; install it locally before building with `mvn install -DskipTests`, which also builds the `tests` jar this project's tests need)
+- `multiview-reconstruction.version` = `10.0.2` (released 2026-12-01, from maven.scijava.org incl. the `tests` jar this project's tests need; 10.0.0 has the Zarr interest point store, one `InterestPoint` class with response/sigma/intensity, filtered labels and the scale space; 10.0.2 adds the embeddings as one table per array (mvr commit a6d3bf9f5 of 2026-11-14), the flatfield correction through the N5 API and its block supplier, the resave in batches of views and the fix of the stale staging file read; it brings `edu.emory.mathcs:jtransforms:2.4` as a new transitive dependency. For a SNAPSHOT pin, install mvr locally before building with `mvn install -DskipTests`, which also builds the `tests` jar)
 - `imglib2-cache.version` = `1.0.0-beta-20`
 - `imglib2-algorithm.version` = `0.18.3` (provides `algorithm.blocks.dfield.PositionFieldFunction`, required by mvr's `SplitImgLoaderThinPlateSplineFusion`)
 - `imglib2-realtransform.version` = `4.0.5`
@@ -422,9 +422,9 @@ Cluster/cloud: submit the cluster jar via `spark-submit --class net.preibisch.bi
 ## Branches
 
 - `main` — the one branch since 2026-11-09: `scalespace` (and with it `scalespace-pr108`'s work) was merged into it, as mvr's
-  `scalespace` was merged into mvr `master`. `main` therefore depended on mvr 10.0.0-SNAPSHOT until mvr 10.0.0 was released (pinned by 7621179). Since 2026-11-15 it depends on
-  mvr 10.0.2-SNAPSHOT (the embeddings' table, see `embed-interestpoints` above); the release script refuses SNAPSHOT dependencies,
-  so the next BigStitcher-Spark release waits for the next mvr release.
+  `scalespace` was merged into mvr `master`. `main` therefore depended on mvr 10.0.0-SNAPSHOT until mvr 10.0.0 was released (pinned by 7621179). From 2026-11-15 it depended on
+  mvr 10.0.2-SNAPSHOT (the embeddings' table, see `embed-interestpoints` above), since 2026-12-01 on the released mvr 10.0.2, so
+  a BigStitcher-Spark release is possible again (the release script refuses SNAPSHOT dependencies).
 - Releases so far: 0.1.0 to 0.1.6 (0.1.6 of 2026-11-09 is the last one built on the mvr 9.1.x line, with mvr 9.1.4).
 - Many feature branches still alive (`TPS`, `intensity`, `blocksupplier`, `OpenDAL`, `keller`, `omezarr`, …) — most look merged-or-stale.
 - Remotes: `origin` should point at **JaneliaSciComp/BigStitcher-Spark** (the canonical repo; `PreibischLab/BigStitcher-Spark` is a GitHub redirect), `allen` = AllenNeuralDynamics fork.
