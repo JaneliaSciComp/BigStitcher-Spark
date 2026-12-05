@@ -16,6 +16,14 @@ import picocli.CommandLine;
 import picocli.CommandLine.Option;
 import util.URITools;
 
+/**
+ * Command-line counterpart of BigStitcher's "Create Dataset".
+ * view (every channel of a file becomes a view of its own): the image sizes come from Bio-Formats, the voxel sizes
+ * from the files' metadata or {@code --voxelSize}, the attributes (angle, tile, illumination) from the command line.
+ * The result is a new BigStitcher XML with the Bio-Formats file-list image loader, the view setups and the
+ * calibration transforms, ready for {@code apply-transformation}, {@code resave}, {@code detect-interestpoints} and
+ * the registration. Not a Spark job.
+ */
 public class CreateDataset extends AbstractBasic implements Callable<Void>, Serializable
 {
 	private static final long serialVersionUID = -5155338208494730656L;
